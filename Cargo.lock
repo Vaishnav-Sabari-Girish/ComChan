@@ -2027,7 +2027,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
- "libm",
 ]
 
 [[package]]
@@ -2639,7 +2638,6 @@ dependencies = [
 name = "ratatui-wireframe"
 version = "0.7.0"
 dependencies = [
- "num-traits",
  "ratatui",
  "spin",
  "wrfm",
