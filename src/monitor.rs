@@ -18,6 +18,8 @@ use crossterm::{
 
 use pretty_hex::*;
 
+use crate::scripting::{ScriptAction, ScriptHost};
+
 enum MonitorCommand {
     Repaint(u8),
     SwitchMode,
@@ -51,6 +53,46 @@ fn strip_ansi(s: &str) -> String {
         }
     }
     out
+}
+
+/// Apply what a script asked for. `Plot` values are appended to `plots`
+/// (monitor mode only uses them for CSV export).
+fn apply_script_actions(
+    actions: Vec<ScriptAction>,
+    mut port: Option<&mut Box<dyn serialport::SerialPort>>,
+    log_writer: &mut Option<BufWriter<std::fs::File>>,
+    plots: &mut Vec<(String, f64)>,
+) {
+    for action in actions {
+        match action {
+            ScriptAction::Log(msg) => {
+                print!("\r{color_cyan}[script] {msg}{color_reset}\r\n");
+                io::stdout().flush().ok();
+                if let Some(w) = log_writer.as_mut() {
+                    writeln!(w, "SCRIPT [{}]: {}", get_timestamp(), msg).ok();
+                    let _ = w.flush();
+                }
+            }
+            ScriptAction::Write(data) => {
+                if let Some(p) = port.as_mut() {
+                    if let Err(e) = p.write_all(data.as_bytes()) {
+                        print!("\r{color_red}[script] write failed: {e}{color_reset}\r\n");
+                    } else {
+                        p.flush().ok();
+                        if let Some(w) = log_writer.as_mut() {
+                            writeln!(w, "TX [{}]: {}", get_timestamp(), data.trim_end()).ok();
+                            let _ = w.flush();
+                        }
+                    }
+                } else {
+                    print!(
+                        "\r{color_yellow}[script] write ignored (no serial port){color_reset}\r\n"
+                    );
+                }
+            }
+            ScriptAction::Plot { name, value } => plots.push((name, value)),
+        }
+    }
 }
 
 #[cfg(feature = "ble")]
@@ -179,6 +221,22 @@ pub fn run_normal_mode(
         )
     } else {
         None
+    };
+
+    let mut script_host: Option<ScriptHost> = match &config.script {
+        Some(path) => {
+            if config.rtt || config.ble || config.replay_file.is_some() {
+                eprintln!(
+                    "{color_yellow}Scripting is not supported in this input mode yet (use --plot, serial or --simulate){color_reset}"
+                );
+            }
+            let (host, actions) =
+                ScriptHost::load(path).map_err(|e| format!("Script error: {e}"))?;
+            let mut ignored = Vec::new();
+            apply_script_actions(actions, None, &mut log_writer, &mut ignored);
+            Some(host)
+        }
+        None => None,
     };
 
     println!(
@@ -486,9 +544,17 @@ pub fn run_normal_mode(
                     io::stdout().flush().ok();
                 }
 
+                let mut plots: Vec<(String, f64)> = Vec::new();
+                if let Some(host) = script_host.as_mut() {
+                    let clean = strip_ansi(sim_text.trim());
+                    let actions = host.on_serial(&clean);
+                    apply_script_actions(actions, None, &mut log_writer, &mut plots);
+                }
+
                 if let Some(ref mut streamer) = csv_streamer {
                     let clean = strip_ansi(sim_text.trim());
-                    let readings = crate::parser::parse_sensor_data(&clean);
+                    let mut readings = crate::parser::parse_sensor_data(&clean);
+                    readings.extend(plots);
                     let _ = streamer.write_row(&readings);
                 }
 
@@ -702,8 +768,20 @@ pub fn run_normal_mode(
                                 let _ = writer.flush();
                             }
 
+                            let mut script_plots: Vec<(String, f64)> = Vec::new();
+                            if let Some(host) = script_host.as_mut() {
+                                let actions = host.on_serial(trimmed);
+                                apply_script_actions(
+                                    actions,
+                                    Some(&mut *p),
+                                    &mut log_writer,
+                                    &mut script_plots,
+                                );
+                            }
+
                             if let Some(ref mut streamer) = csv_streamer {
-                                let readings = crate::parser::parse_sensor_data(trimmed);
+                                let mut readings = crate::parser::parse_sensor_data(trimmed);
+                                readings.extend(script_plots);
                                 let _ = streamer.write_row(&readings);
                             }
                         }

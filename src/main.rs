@@ -11,6 +11,7 @@ mod plotter;
 mod port_finder;
 mod replay;
 mod rtt_reader;
+mod scripting;
 mod serial;
 mod tui_monitor;
 

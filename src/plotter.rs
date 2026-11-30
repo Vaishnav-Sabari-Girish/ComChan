@@ -25,6 +25,7 @@ use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Read, Write};
 use std::time::{Duration, Instant};
 
+use crate::scripting::{ScriptAction, ScriptHost};
 use ratatui_wireframe::WireframeWidget;
 
 #[cfg(feature = "ratty")]
@@ -148,6 +149,8 @@ struct PlotterState {
 
     show_help: bool,
     sensor_scroll: usize,
+    script: Option<ScriptHost>,
+    pending_writes: Vec<String>,
 }
 
 const DISCARD_FIRST_LINES: usize = 3;
@@ -238,6 +241,8 @@ impl PlotterState {
 
             show_help: false,
             sensor_scroll: 0,
+            script: None,
+            pending_writes: Vec::new(),
         }
     }
 
@@ -249,6 +254,20 @@ impl PlotterState {
             self.sensor_order.push(name.to_string());
         }
         self.sensors.get_mut(name).unwrap()
+    }
+
+    fn handle_script_actions(
+        &mut self,
+        actions: Vec<ScriptAction>,
+        plots: &mut Vec<(String, f64)>,
+    ) {
+        for action in actions {
+            match action {
+                ScriptAction::Log(msg) => self.last_error = Some(format!("[script] {msg}")),
+                ScriptAction::Write(data) => self.pending_writes.push(data),
+                ScriptAction::Plot { name, value } => plots.push((name, value)),
+            }
+        }
     }
 
     fn ingest_line(&mut self, line: &str, max_points: usize) {
@@ -263,7 +282,11 @@ impl PlotterState {
             return;
         }
 
-        let readings = parse_sensor_data(clean);
+        let mut readings = parse_sensor_data(clean);
+        if let Some(host) = self.script.as_mut() {
+            let actions = host.on_serial(clean);
+            self.handle_script_actions(actions, &mut readings);
+        }
         if readings.is_empty() {
             return;
         }
@@ -465,6 +488,11 @@ pub fn run_plotter_mode(
         None
     };
 
+    let script_loaded = match &config.script {
+        Some(path) => Some(ScriptHost::load(path).map_err(|e| format!("Script error: {e}"))?),
+        None => None,
+    };
+
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
@@ -508,6 +536,11 @@ pub fn run_plotter_mode(
     };
 
     let mut state = PlotterState::new(config.export_limit, csv_streamer, config.obj_file);
+    if let Some((host, actions)) = script_loaded {
+        state.script = Some(host);
+        let mut ignored = Vec::new();
+        state.handle_script_actions(actions, &mut ignored);
+    }
     let mut serial_buf = [0u8; 1024];
 
     if let crate::config::BrailleModel::Custom(ref path) = config.braille {
@@ -686,6 +719,16 @@ pub fn run_plotter_mode(
                     needs_draw = true;
                     std::thread::sleep(Duration::from_millis(200));
                 }
+            }
+        }
+
+        if !state.pending_writes.is_empty() {
+            let writes = std::mem::take(&mut state.pending_writes);
+            if let Some(p) = port.as_mut() {
+                for w in writes {
+                    let _ = p.write_all(w.as_bytes());
+                }
+                let _ = p.flush();
             }
         }
 
