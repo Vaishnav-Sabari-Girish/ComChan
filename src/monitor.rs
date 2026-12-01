@@ -58,14 +58,16 @@ pub(crate) fn strip_ansi(s: &str) -> String {
 /// Apply what a script asked for. `Plot` values are appended to `plots`
 /// (monitor mode only uses them for CSV export).
 ///
-/// Returns `true` if a serial write failed, so the caller can treat the
-/// connection as lost and reconnect, like the user-input write path does.
+/// If a serial write fails, that write and every later write are returned
+/// unsent (log and plot actions are still applied), so the caller can mark the
+/// connection lost and re-queue them for the next connection.
 fn apply_script_actions(
     actions: Vec<ScriptAction>,
     mut port: Option<&mut Box<dyn serialport::SerialPort>>,
     log_writer: &mut Option<BufWriter<std::fs::File>>,
     plots: &mut Vec<(String, f64)>,
-) -> bool {
+) -> Vec<String> {
+    let mut unsent: Vec<String> = Vec::new();
     let mut write_failed = false;
     for action in actions {
         match action {
@@ -78,7 +80,9 @@ fn apply_script_actions(
                 }
             }
             ScriptAction::Write(data) => {
-                if let Some(p) = port.as_mut() {
+                if write_failed {
+                    unsent.push(data);
+                } else if let Some(p) = port.as_mut() {
                     if let Err(e) = p.write_all(data.as_bytes()) {
                         print!("\r{color_red}[script] write failed: {e}{color_reset}\r\n");
                         if let Some(w) = log_writer.as_mut() {
@@ -87,7 +91,7 @@ fn apply_script_actions(
                             let _ = w.flush();
                         }
                         write_failed = true;
-                        break;
+                        unsent.push(data);
                     } else {
                         p.flush().ok();
                         if let Some(w) = log_writer.as_mut() {
@@ -104,7 +108,7 @@ fn apply_script_actions(
             ScriptAction::Plot { name, value } => plots.push((name, value)),
         }
     }
-    write_failed
+    unsent
 }
 
 #[cfg(feature = "ble")]
@@ -235,7 +239,8 @@ pub fn run_normal_mode(
         None
     };
 
-    let mut startup_writes: Vec<String> = Vec::new();
+    // Writes waiting for a connection: from `on_start`, or unsent after a failure.
+    let mut pending_script_writes: Vec<String> = Vec::new();
     let mut script_host: Option<ScriptHost> = match &config.script {
         Some(path) => {
             if config.rtt || config.ble || config.replay_file.is_some() {
@@ -249,12 +254,19 @@ pub fn run_normal_mode(
             let mut rest = Vec::new();
             for action in actions {
                 match action {
-                    ScriptAction::Write(data) => startup_writes.push(data),
+                    ScriptAction::Write(data) => pending_script_writes.push(data),
                     other => rest.push(other),
                 }
             }
-            let mut ignored = Vec::new();
-            apply_script_actions(rest, None, &mut log_writer, &mut ignored);
+            // Normal mode has no plot view, and a CSV row written here would fix
+            // the CSV header to these names only, so `on_start` plots are ignored.
+            let mut start_plots = Vec::new();
+            apply_script_actions(rest, None, &mut log_writer, &mut start_plots);
+            if !start_plots.is_empty() {
+                eprintln!(
+                    "{color_yellow}[script] plot() in on_start is ignored in the normal monitor (use --plot){color_reset}"
+                );
+            }
             Some(host)
         }
         None => None,
@@ -543,13 +555,15 @@ pub fn run_normal_mode(
 
         // Deliver writes queued by `on_start` once there is a port (or tell the
         // user they can't be delivered, e.g. in --simulate).
-        if !startup_writes.is_empty() && (port.is_some() || skip_serial) {
-            let writes = std::mem::take(&mut startup_writes)
+        if !pending_script_writes.is_empty() && (port.is_some() || skip_serial) {
+            let writes = std::mem::take(&mut pending_script_writes)
                 .into_iter()
                 .map(ScriptAction::Write)
                 .collect();
             let mut ignored = Vec::new();
-            if apply_script_actions(writes, port.as_mut(), &mut log_writer, &mut ignored) {
+            let unsent = apply_script_actions(writes, port.as_mut(), &mut log_writer, &mut ignored);
+            if !unsent.is_empty() {
+                pending_script_writes = unsent;
                 is_connected = false;
             }
         }
@@ -806,12 +820,14 @@ pub fn run_normal_mode(
                             let mut script_plots: Vec<(String, f64)> = Vec::new();
                             if let Some(host) = script_host.as_mut() {
                                 let actions = host.on_serial(trimmed);
-                                if apply_script_actions(
+                                let unsent = apply_script_actions(
                                     actions,
                                     Some(&mut *p),
                                     &mut log_writer,
                                     &mut script_plots,
-                                ) {
+                                );
+                                if !unsent.is_empty() {
+                                    pending_script_writes.extend(unsent);
                                     is_connected = false;
                                 }
                             }
@@ -820,6 +836,12 @@ pub fn run_normal_mode(
                                 let mut readings = crate::parser::parse_sensor_data(trimmed);
                                 readings.extend(script_plots);
                                 let _ = streamer.write_row(&readings);
+                            }
+
+                            // The port just failed: stop feeding the script from the
+                            // buffered lines; the rest are handled after reconnecting.
+                            if !is_connected {
+                                break;
                             }
                         }
 
