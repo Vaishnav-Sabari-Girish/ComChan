@@ -18,6 +18,8 @@ use crossterm::{
 
 use pretty_hex::*;
 
+use crate::scripting::{ScriptAction, ScriptHost};
+
 enum MonitorCommand {
     Repaint(u8),
     SwitchMode,
@@ -25,7 +27,7 @@ enum MonitorCommand {
     Quit,
 }
 
-fn strip_ansi(s: &str) -> String {
+pub(crate) fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
 
     let mut chars = s.chars().peekable();
@@ -51,6 +53,100 @@ fn strip_ansi(s: &str) -> String {
         }
     }
     out
+}
+
+/// Like `write_all`, but also reports how many bytes were written before an
+/// error, so a failed command can be re-queued without repeating its prefix.
+fn write_tracked(port: &mut dyn Write, data: &[u8]) -> (usize, io::Result<()>) {
+    let mut written = 0;
+    while written < data.len() {
+        match port.write(&data[written..]) {
+            Ok(0) => return (written, Err(io::ErrorKind::WriteZero.into())),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return (written, Err(e)),
+        }
+    }
+    (written, Ok(()))
+}
+
+/// Script writes waiting for a connection. Anything still queued when the
+/// monitor exits (quit, detach, mode switch) is reported instead of vanishing.
+#[derive(Default)]
+struct PendingScriptWrites(Vec<String>);
+
+impl Drop for PendingScriptWrites {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            eprint!(
+                "\r\n{color_yellow}[script] {} queued write(s) were never sent: {:?}{color_reset}\r\n",
+                self.0.len(),
+                self.0
+            );
+        }
+    }
+}
+
+/// Apply what a script asked for. `Plot` values are appended to `plots`
+/// (monitor mode only uses them for CSV export).
+///
+/// If a serial write fails, that write and every later write are returned
+/// unsent (log and plot actions are still applied), so the caller can mark the
+/// connection lost and re-queue them for the next connection. For the write
+/// that failed, only the bytes the device has not received yet are returned
+/// (a partial write is not repeated); later writes are returned whole.
+fn apply_script_actions(
+    actions: Vec<ScriptAction>,
+    mut port: Option<&mut Box<dyn serialport::SerialPort>>,
+    log_writer: &mut Option<BufWriter<std::fs::File>>,
+    plots: &mut Vec<(String, f64)>,
+) -> Vec<String> {
+    let mut unsent: Vec<String> = Vec::new();
+    let mut write_failed = false;
+    for action in actions {
+        match action {
+            ScriptAction::Log(msg) => {
+                print!("\r{color_cyan}[script] {msg}{color_reset}\r\n");
+                io::stdout().flush().ok();
+                if let Some(w) = log_writer.as_mut() {
+                    writeln!(w, "SCRIPT [{}]: {}", get_timestamp(), msg).ok();
+                    let _ = w.flush();
+                }
+            }
+            ScriptAction::Write(data) => {
+                if write_failed {
+                    unsent.push(data);
+                } else if let Some(p) = port.as_mut() {
+                    let (written, result) = write_tracked(p.as_mut(), data.as_bytes());
+                    if let Err(e) = result {
+                        print!("\r{color_red}[script] write failed: {e}{color_reset}\r\n");
+                        if let Some(w) = log_writer.as_mut() {
+                            writeln!(w, "ERROR [{}]: Script write error: {}", get_timestamp(), e)
+                                .ok();
+                            let _ = w.flush();
+                        }
+                        write_failed = true;
+                        // Re-queue only what the device has not received yet.
+                        unsent.push(data.get(written..).map(str::to_owned).unwrap_or_else(|| {
+                            String::from_utf8_lossy(&data.as_bytes()[written..]).into_owned()
+                        }));
+                    } else {
+                        p.flush().ok();
+                        if let Some(w) = log_writer.as_mut() {
+                            writeln!(w, "TX [{}]: {}", get_timestamp(), data.trim_end()).ok();
+                            let _ = w.flush();
+                        }
+                    }
+                } else {
+                    print!(
+                        "\r{color_yellow}[script] write ignored (no serial port){color_reset}\r\n"
+                    );
+                }
+            }
+            ScriptAction::Plot { name, value } => plots.push((name, value)),
+        }
+    }
+    unsent
 }
 
 #[cfg(feature = "ble")]
@@ -179,6 +275,39 @@ pub fn run_normal_mode(
         )
     } else {
         None
+    };
+
+    // Writes waiting for a connection: from `on_start`, or unsent after a failure.
+    let mut pending_script_writes = PendingScriptWrites::default();
+    let mut script_host: Option<ScriptHost> = match &config.script {
+        Some(path) => {
+            if config.rtt || config.ble || config.replay_file.is_some() {
+                eprintln!(
+                    "{color_yellow}Scripting is not supported in this input mode yet (use --plot, serial or --simulate){color_reset}"
+                );
+            }
+            let (host, actions) =
+                ScriptHost::load(path).map_err(|e| format!("Script error: {e}"))?;
+            // No port is open yet: keep `on_start` writes for the first connection.
+            let mut rest = Vec::new();
+            for action in actions {
+                match action {
+                    ScriptAction::Write(data) => pending_script_writes.0.push(data),
+                    other => rest.push(other),
+                }
+            }
+            // Normal mode has no plot view, and a CSV row written here would fix
+            // the CSV header to these names only, so `on_start` plots are ignored.
+            let mut start_plots = Vec::new();
+            apply_script_actions(rest, None, &mut log_writer, &mut start_plots);
+            if !start_plots.is_empty() {
+                eprintln!(
+                    "{color_yellow}[script] plot() in on_start is ignored in the normal monitor (use --plot){color_reset}"
+                );
+            }
+            Some(host)
+        }
+        None => None,
     };
 
     println!(
@@ -462,6 +591,21 @@ pub fn run_normal_mode(
         let mut is_connected = true;
         let mut hex_buf: Vec<u8> = Vec::new();
 
+        // Deliver writes queued by `on_start` once there is a port (or tell the
+        // user they can't be delivered, e.g. in --simulate).
+        if !pending_script_writes.0.is_empty() && (port.is_some() || skip_serial) {
+            let writes = std::mem::take(&mut pending_script_writes.0)
+                .into_iter()
+                .map(ScriptAction::Write)
+                .collect();
+            let mut ignored = Vec::new();
+            let unsent = apply_script_actions(writes, port.as_mut(), &mut log_writer, &mut ignored);
+            if !unsent.is_empty() {
+                pending_script_writes.0 = unsent;
+                is_connected = false;
+            }
+        }
+
         // Read / Write Data
         while running.load(std::sync::atomic::Ordering::SeqCst) && is_connected {
             if config.simulate {
@@ -486,9 +630,18 @@ pub fn run_normal_mode(
                     io::stdout().flush().ok();
                 }
 
+                let mut plots: Vec<(String, f64)> = Vec::new();
+                if let Some(host) = script_host.as_mut() {
+                    let clean = strip_ansi(sim_text.trim());
+                    let actions = host.on_serial(&clean);
+                    // No serial port in simulate mode, so nothing can fail here.
+                    apply_script_actions(actions, None, &mut log_writer, &mut plots);
+                }
+
                 if let Some(ref mut streamer) = csv_streamer {
                     let clean = strip_ansi(sim_text.trim());
-                    let readings = crate::parser::parse_sensor_data(&clean);
+                    let mut readings = crate::parser::parse_sensor_data(&clean);
+                    readings.extend(plots);
                     let _ = streamer.write_row(&readings);
                 }
 
@@ -702,9 +855,31 @@ pub fn run_normal_mode(
                                 let _ = writer.flush();
                             }
 
+                            let mut script_plots: Vec<(String, f64)> = Vec::new();
+                            if let Some(host) = script_host.as_mut() {
+                                let actions = host.on_serial(trimmed);
+                                let unsent = apply_script_actions(
+                                    actions,
+                                    Some(&mut *p),
+                                    &mut log_writer,
+                                    &mut script_plots,
+                                );
+                                if !unsent.is_empty() {
+                                    pending_script_writes.0.extend(unsent);
+                                    is_connected = false;
+                                }
+                            }
+
                             if let Some(ref mut streamer) = csv_streamer {
-                                let readings = crate::parser::parse_sensor_data(trimmed);
+                                let mut readings = crate::parser::parse_sensor_data(trimmed);
+                                readings.extend(script_plots);
                                 let _ = streamer.write_row(&readings);
+                            }
+
+                            // The port just failed: stop feeding the script from the
+                            // buffered lines; the rest are handled after reconnecting.
+                            if !is_connected {
+                                break;
                             }
                         }
 
@@ -735,6 +910,12 @@ pub fn run_normal_mode(
                         is_connected = false;
                     }
                 }
+            }
+
+            // A script write (or read) just failed: reconnect before touching the
+            // port again. Pending user input stays queued until then.
+            if !is_connected {
+                continue;
             }
 
             // Write user input

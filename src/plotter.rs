@@ -25,6 +25,7 @@ use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Read, Write};
 use std::time::{Duration, Instant};
 
+use crate::scripting::{ScriptAction, ScriptHost};
 use ratatui_wireframe::WireframeWidget;
 
 #[cfg(feature = "ratty")]
@@ -148,6 +149,10 @@ struct PlotterState {
 
     show_help: bool,
     sensor_scroll: usize,
+    script: Option<ScriptHost>,
+    /// Messages from `comchan::log`, shown in the status bar and written to --log.
+    pending_logs: Vec<String>,
+    pending_writes: Vec<String>,
 }
 
 const DISCARD_FIRST_LINES: usize = 3;
@@ -238,6 +243,9 @@ impl PlotterState {
 
             show_help: false,
             sensor_scroll: 0,
+            script: None,
+            pending_logs: Vec::new(),
+            pending_writes: Vec::new(),
         }
     }
 
@@ -249,6 +257,20 @@ impl PlotterState {
             self.sensor_order.push(name.to_string());
         }
         self.sensors.get_mut(name).unwrap()
+    }
+
+    fn handle_script_actions(
+        &mut self,
+        actions: Vec<ScriptAction>,
+        plots: &mut Vec<(String, f64)>,
+    ) {
+        for action in actions {
+            match action {
+                ScriptAction::Log(msg) => self.pending_logs.push(msg),
+                ScriptAction::Write(data) => self.pending_writes.push(data),
+                ScriptAction::Plot { name, value } => plots.push((name, value)),
+            }
+        }
     }
 
     fn ingest_line(&mut self, line: &str, max_points: usize) {
@@ -263,7 +285,17 @@ impl PlotterState {
             return;
         }
 
-        let readings = parse_sensor_data(clean);
+        let mut readings = parse_sensor_data(clean);
+        if let Some(host) = self.script.as_mut() {
+            // Scripts are documented to receive ANSI-stripped lines.
+            let actions = host.on_serial(&crate::monitor::strip_ansi(clean));
+            self.handle_script_actions(actions, &mut readings);
+        }
+        self.ingest_readings(readings, max_points);
+    }
+
+    /// Feed (name, value) pairs into the CSV stream, sensors and export buffers.
+    fn ingest_readings(&mut self, readings: Vec<(String, f64)>, max_points: usize) {
         if readings.is_empty() {
             return;
         }
@@ -465,6 +497,11 @@ pub fn run_plotter_mode(
         None
     };
 
+    let script_loaded = match &config.script {
+        Some(path) => Some(ScriptHost::load(path).map_err(|e| format!("Script error: {e}"))?),
+        None => None,
+    };
+
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
@@ -508,6 +545,12 @@ pub fn run_plotter_mode(
     };
 
     let mut state = PlotterState::new(config.export_limit, csv_streamer, config.obj_file);
+    if let Some((host, actions)) = script_loaded {
+        state.script = Some(host);
+        let mut start_plots = Vec::new();
+        state.handle_script_actions(actions, &mut start_plots);
+        state.ingest_readings(start_plots, config.plot_points);
+    }
     let mut serial_buf = [0u8; 1024];
 
     if let crate::config::BrailleModel::Custom(ref path) = config.braille {
@@ -685,6 +728,45 @@ pub fn run_plotter_mode(
                     state.last_error = Some(format!("Waiting for {port_name}..."));
                     needs_draw = true;
                     std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
+
+        for msg in std::mem::take(&mut state.pending_logs) {
+            if let Some(ref mut writer) = log_writer {
+                let _ = writeln!(writer, "SCRIPT [{}]: {}", get_timestamp(), msg);
+                let _ = writer.flush();
+            }
+            state.last_error = Some(format!("[script] {msg}"));
+        }
+
+        if !state.pending_writes.is_empty() {
+            let writes = std::mem::take(&mut state.pending_writes);
+            match port.as_mut() {
+                Some(p) => {
+                    for w in writes {
+                        if let Err(e) = p.write_all(w.as_bytes()) {
+                            state.last_error = Some(format!("[script] write failed: {e}"));
+                            if let Some(ref mut writer) = log_writer {
+                                let _ = writeln!(
+                                    writer,
+                                    "ERROR [{}]: Script write error: {}",
+                                    get_timestamp(),
+                                    e
+                                );
+                                let _ = writer.flush();
+                            }
+                            break;
+                        }
+                        if let Some(ref mut writer) = log_writer {
+                            let _ = writeln!(writer, "TX [{}]: {}", get_timestamp(), w.trim_end());
+                            let _ = writer.flush();
+                        }
+                    }
+                    let _ = p.flush();
+                }
+                None => {
+                    state.last_error = Some("[script] write ignored (no serial port)".to_string());
                 }
             }
         }

@@ -11,6 +11,7 @@ mod plotter;
 mod port_finder;
 mod replay;
 mod rtt_reader;
+mod scripting;
 mod serial;
 mod tui_monitor;
 
@@ -86,6 +87,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let config = load_config(args.config_file.clone())?;
     let merged = merge_config_and_args(config, args);
+
+    if merged.script.is_some() {
+        if merged.tui && !merged.plot {
+            eprintln!(
+                "{color_yellow}--script is not supported in --tui mode yet (use --plot or the normal monitor){color_reset}"
+            );
+        }
+        if merged.replay_file.is_none()
+            && !merged.rtt
+            && !merged.ble
+            && merged.port.as_ref().is_some_and(|p| p.len() == 2)
+        {
+            eprintln!("{color_yellow}--script is not supported in dual-port mode yet{color_reset}");
+        }
+    }
 
     let used_auto_port = {
         let first = merged

@@ -13,7 +13,7 @@ impl Model {
     pub fn from_wrfm(wrfm: WrfmModel) -> Self {
         Self {
             vertices: wrfm.vertices,
-            edges: wrfm.edges,
+            edges: wrfm.edges.into_iter().collect(),
         }
     }
 
@@ -125,7 +125,8 @@ impl Model {
 
         CUBE.call_once(|| {
             let cube_data = include_str!("./models/cube.wrfm");
-            let wrfm = WrfmModel::from_str("cube", cube_data).unwrap();
+            let wrfm =
+                WrfmModel::from_str("cube", cube_data).expect("built-in cube.wrfm is invalid");
             Self::from_wrfm(wrfm)
         })
     }
@@ -135,7 +136,8 @@ impl Model {
 
         TETRAHEDRON.call_once(|| {
             let tetra_data = include_str!("./models/tetrahedron.wrfm");
-            let wrfm = WrfmModel::from_str("tetrahedron", tetra_data).unwrap();
+            let wrfm = WrfmModel::from_str("tetrahedron", tetra_data)
+                .expect("built-in tetrahedron.wrfm is invalid");
             Self::from_wrfm(wrfm)
         })
     }
@@ -145,7 +147,8 @@ impl Model {
 
         OCTAHEDRON.call_once(|| {
             let octa_data = include_str!("./models/octahedron.wrfm");
-            let wrfm = WrfmModel::from_str("octahedron", octa_data).unwrap();
+            let wrfm = WrfmModel::from_str("octahedron", octa_data)
+                .expect("built-in octahedron.wrfm is invalid");
             Self::from_wrfm(wrfm)
         })
     }

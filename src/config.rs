@@ -338,6 +338,12 @@ pub struct Args {
 
     #[arg(long, action = clap::ArgAction::SetTrue, help = "Scan and connect to a BLE device for telemetry streaming")]
     pub ble: bool,
+
+    #[arg(
+        long = "script",
+        help = "Path to a script (.rhai) run on every received line"
+    )]
+    pub script: Option<String>,
 }
 
 /// The resolved, merged configuration used at runtime.
@@ -373,6 +379,7 @@ pub struct MergedConfig {
     pub chip: Option<String>,
     pub ble: bool,
     pub chart: ChartType,
+    pub script: Option<String>,
 }
 
 // Generate completions
@@ -570,5 +577,6 @@ pub fn merge_config_and_args(config: Config, args: Args) -> MergedConfig {
         chip: args.chip,
         ble: args.ble || config.ble.unwrap_or(false),
         chart: args.chart.or(config.chart).unwrap_or(ChartType::Line),
+        script: args.script,
     }
 }
