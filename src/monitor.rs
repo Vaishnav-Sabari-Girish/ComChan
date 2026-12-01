@@ -55,6 +55,38 @@ pub(crate) fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// Like `write_all`, but also reports how many bytes were written before an
+/// error, so a failed command can be re-queued without repeating its prefix.
+fn write_tracked(port: &mut dyn Write, data: &[u8]) -> (usize, io::Result<()>) {
+    let mut written = 0;
+    while written < data.len() {
+        match port.write(&data[written..]) {
+            Ok(0) => return (written, Err(io::ErrorKind::WriteZero.into())),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return (written, Err(e)),
+        }
+    }
+    (written, Ok(()))
+}
+
+/// Script writes waiting for a connection. Anything still queued when the
+/// monitor exits (quit, detach, mode switch) is reported instead of vanishing.
+#[derive(Default)]
+struct PendingScriptWrites(Vec<String>);
+
+impl Drop for PendingScriptWrites {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            eprint!(
+                "\r\n{color_yellow}[script] {} queued write(s) were never sent: {:?}{color_reset}\r\n",
+                self.0.len(),
+                self.0
+            );
+        }
+    }
+}
+
 /// Apply what a script asked for. `Plot` values are appended to `plots`
 /// (monitor mode only uses them for CSV export).
 ///
@@ -83,7 +115,8 @@ fn apply_script_actions(
                 if write_failed {
                     unsent.push(data);
                 } else if let Some(p) = port.as_mut() {
-                    if let Err(e) = p.write_all(data.as_bytes()) {
+                    let (written, result) = write_tracked(p.as_mut(), data.as_bytes());
+                    if let Err(e) = result {
                         print!("\r{color_red}[script] write failed: {e}{color_reset}\r\n");
                         if let Some(w) = log_writer.as_mut() {
                             writeln!(w, "ERROR [{}]: Script write error: {}", get_timestamp(), e)
@@ -91,7 +124,10 @@ fn apply_script_actions(
                             let _ = w.flush();
                         }
                         write_failed = true;
-                        unsent.push(data);
+                        // Re-queue only what the device has not received yet.
+                        unsent.push(data.get(written..).map(str::to_owned).unwrap_or_else(|| {
+                            String::from_utf8_lossy(&data.as_bytes()[written..]).into_owned()
+                        }));
                     } else {
                         p.flush().ok();
                         if let Some(w) = log_writer.as_mut() {
@@ -240,7 +276,7 @@ pub fn run_normal_mode(
     };
 
     // Writes waiting for a connection: from `on_start`, or unsent after a failure.
-    let mut pending_script_writes: Vec<String> = Vec::new();
+    let mut pending_script_writes = PendingScriptWrites::default();
     let mut script_host: Option<ScriptHost> = match &config.script {
         Some(path) => {
             if config.rtt || config.ble || config.replay_file.is_some() {
@@ -254,7 +290,7 @@ pub fn run_normal_mode(
             let mut rest = Vec::new();
             for action in actions {
                 match action {
-                    ScriptAction::Write(data) => pending_script_writes.push(data),
+                    ScriptAction::Write(data) => pending_script_writes.0.push(data),
                     other => rest.push(other),
                 }
             }
@@ -555,15 +591,15 @@ pub fn run_normal_mode(
 
         // Deliver writes queued by `on_start` once there is a port (or tell the
         // user they can't be delivered, e.g. in --simulate).
-        if !pending_script_writes.is_empty() && (port.is_some() || skip_serial) {
-            let writes = std::mem::take(&mut pending_script_writes)
+        if !pending_script_writes.0.is_empty() && (port.is_some() || skip_serial) {
+            let writes = std::mem::take(&mut pending_script_writes.0)
                 .into_iter()
                 .map(ScriptAction::Write)
                 .collect();
             let mut ignored = Vec::new();
             let unsent = apply_script_actions(writes, port.as_mut(), &mut log_writer, &mut ignored);
             if !unsent.is_empty() {
-                pending_script_writes = unsent;
+                pending_script_writes.0 = unsent;
                 is_connected = false;
             }
         }
@@ -827,7 +863,7 @@ pub fn run_normal_mode(
                                     &mut script_plots,
                                 );
                                 if !unsent.is_empty() {
-                                    pending_script_writes.extend(unsent);
+                                    pending_script_writes.0.extend(unsent);
                                     is_connected = false;
                                 }
                             }
@@ -872,6 +908,12 @@ pub fn run_normal_mode(
                         is_connected = false;
                     }
                 }
+            }
+
+            // A script write (or read) just failed: reconnect before touching the
+            // port again. Pending user input stays queued until then.
+            if !is_connected {
+                continue;
             }
 
             // Write user input
