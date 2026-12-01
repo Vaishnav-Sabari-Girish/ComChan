@@ -1,0 +1,548 @@
+diff --git a/crates/ratatui-wireframe/Cargo.toml b/crates/ratatui-wireframe/Cargo.toml
+index a0553a5..32953a2 100644
+--- a/crates/ratatui-wireframe/Cargo.toml
++++ b/crates/ratatui-wireframe/Cargo.toml
+@@ -11,6 +11,7 @@ keywords = ["tui", "embedded-systems", "serial-communication"]
+ categories = ["command-line-utilities", "embedded"]
+ 
+ [dependencies]
++num-traits = { version = "0.2", default-features = false, features = ["libm"] }
+ ratatui = { version = "0.30.0", default-features = false }
+ spin = { version = "0.12.0", default-features = false, features = ["once"] }
+ wrfm = { version = "0.6.0", default-features = false }
+diff --git a/examples/scripting/telemetry.rhai b/examples/scripting/telemetry.rhai
+index 25096c0..7da77d4 100644
+--- a/examples/scripting/telemetry.rhai
++++ b/examples/scripting/telemetry.rhai
+@@ -1,5 +1,11 @@
+ // telemetry.rhai — example ComChan script
++//
++// `this` is a map that persists between callbacks; use it for state.
++// With --csv, plotted names become columns. The CSV header is fixed by the
++// first row written, so plot every name you need from the first line on.
++
+ fn on_start() {
++    this.fan_on = false;
+     comchan::log("telemetry.rhai loaded");
+ }
+ 
+@@ -7,15 +13,30 @@ fn on_serial(line) {
+     if !line.starts_with("Temperature:") { return; }
+ 
+     // "Temperature: 21.5, Humidity: ..." -> "21.5"
+-    let first = line.split(",")[0];
+-    let raw = first.split(":")[1];
++    let fields = line.split(",")[0].split(":");
++    if fields.len() < 2 { return; }
++
++    let raw = fields[1];
+     raw.trim();
+ 
+-    let temp = parse_float(raw);
++    // Ignore truncated or noisy lines instead of raising a script error.
++    let temp = 0.0;
++    try {
++        temp = parse_float(raw);
++    } catch {
++        return;
++    }
++
+     comchan::plot("temp_c", temp);
+ 
+-    if temp > 40.0 {
++    // Act only when crossing a threshold, not on every sample (hysteresis).
++    if temp > 40.0 && !this.fan_on {
++        this.fan_on = true;
+         comchan::log("too hot: " + temp);
+         comchan::write("FAN:ON\n");
++    } else if temp < 35.0 && this.fan_on {
++        this.fan_on = false;
++        comchan::log("cooled down: " + temp);
++        comchan::write("FAN:OFF\n");
+     }
+ }
+diff --git a/src/main.rs b/src/main.rs
+index 7a379bb..1720326 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -88,6 +88,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+     let config = load_config(args.config_file.clone())?;
+     let merged = merge_config_and_args(config, args);
+ 
++    if merged.script.is_some() {
++        if merged.tui && !merged.plot {
++            eprintln!(
++                "{color_yellow}--script is not supported in --tui mode yet (use --plot or the normal monitor){color_reset}"
++            );
++        }
++        if merged.replay_file.is_none()
++            && !merged.rtt
++            && !merged.ble
++            && merged.port.as_ref().is_some_and(|p| p.len() == 2)
++        {
++            eprintln!("{color_yellow}--script is not supported in dual-port mode yet{color_reset}");
++        }
++    }
++
+     let used_auto_port = {
+         let first = merged
+             .port
+diff --git a/src/monitor.rs b/src/monitor.rs
+index 83b05d3..3ebf72d 100644
+--- a/src/monitor.rs
++++ b/src/monitor.rs
+@@ -27,7 +27,7 @@ enum MonitorCommand {
+     Quit,
+ }
+ 
+-fn strip_ansi(s: &str) -> String {
++pub(crate) fn strip_ansi(s: &str) -> String {
+     let mut out = String::with_capacity(s.len());
+ 
+     let mut chars = s.chars().peekable();
+@@ -57,12 +57,16 @@ fn strip_ansi(s: &str) -> String {
+ 
+ /// Apply what a script asked for. `Plot` values are appended to `plots`
+ /// (monitor mode only uses them for CSV export).
++///
++/// Returns `true` if a serial write failed, so the caller can treat the
++/// connection as lost and reconnect, like the user-input write path does.
+ fn apply_script_actions(
+     actions: Vec<ScriptAction>,
+     mut port: Option<&mut Box<dyn serialport::SerialPort>>,
+     log_writer: &mut Option<BufWriter<std::fs::File>>,
+     plots: &mut Vec<(String, f64)>,
+-) {
++) -> bool {
++    let mut write_failed = false;
+     for action in actions {
+         match action {
+             ScriptAction::Log(msg) => {
+@@ -77,6 +81,13 @@ fn apply_script_actions(
+                 if let Some(p) = port.as_mut() {
+                     if let Err(e) = p.write_all(data.as_bytes()) {
+                         print!("\r{color_red}[script] write failed: {e}{color_reset}\r\n");
++                        if let Some(w) = log_writer.as_mut() {
++                            writeln!(w, "ERROR [{}]: Script write error: {}", get_timestamp(), e)
++                                .ok();
++                            let _ = w.flush();
++                        }
++                        write_failed = true;
++                        break;
+                     } else {
+                         p.flush().ok();
+                         if let Some(w) = log_writer.as_mut() {
+@@ -93,6 +104,7 @@ fn apply_script_actions(
+             ScriptAction::Plot { name, value } => plots.push((name, value)),
+         }
+     }
++    write_failed
+ }
+ 
+ #[cfg(feature = "ble")]
+@@ -223,6 +235,7 @@ pub fn run_normal_mode(
+         None
+     };
+ 
++    let mut startup_writes: Vec<String> = Vec::new();
+     let mut script_host: Option<ScriptHost> = match &config.script {
+         Some(path) => {
+             if config.rtt || config.ble || config.replay_file.is_some() {
+@@ -232,8 +245,16 @@ pub fn run_normal_mode(
+             }
+             let (host, actions) =
+                 ScriptHost::load(path).map_err(|e| format!("Script error: {e}"))?;
++            // No port is open yet: keep `on_start` writes for the first connection.
++            let mut rest = Vec::new();
++            for action in actions {
++                match action {
++                    ScriptAction::Write(data) => startup_writes.push(data),
++                    other => rest.push(other),
++                }
++            }
+             let mut ignored = Vec::new();
+-            apply_script_actions(actions, None, &mut log_writer, &mut ignored);
++            apply_script_actions(rest, None, &mut log_writer, &mut ignored);
+             Some(host)
+         }
+         None => None,
+@@ -520,6 +541,19 @@ pub fn run_normal_mode(
+         let mut is_connected = true;
+         let mut hex_buf: Vec<u8> = Vec::new();
+ 
++        // Deliver writes queued by `on_start` once there is a port (or tell the
++        // user they can't be delivered, e.g. in --simulate).
++        if !startup_writes.is_empty() && (port.is_some() || skip_serial) {
++            let writes = std::mem::take(&mut startup_writes)
++                .into_iter()
++                .map(ScriptAction::Write)
++                .collect();
++            let mut ignored = Vec::new();
++            if apply_script_actions(writes, port.as_mut(), &mut log_writer, &mut ignored) {
++                is_connected = false;
++            }
++        }
++
+         // Read / Write Data
+         while running.load(std::sync::atomic::Ordering::SeqCst) && is_connected {
+             if config.simulate {
+@@ -548,6 +582,7 @@ pub fn run_normal_mode(
+                 if let Some(host) = script_host.as_mut() {
+                     let clean = strip_ansi(sim_text.trim());
+                     let actions = host.on_serial(&clean);
++                    // No serial port in simulate mode, so nothing can fail here.
+                     apply_script_actions(actions, None, &mut log_writer, &mut plots);
+                 }
+ 
+@@ -771,12 +806,14 @@ pub fn run_normal_mode(
+                             let mut script_plots: Vec<(String, f64)> = Vec::new();
+                             if let Some(host) = script_host.as_mut() {
+                                 let actions = host.on_serial(trimmed);
+-                                apply_script_actions(
++                                if apply_script_actions(
+                                     actions,
+                                     Some(&mut *p),
+                                     &mut log_writer,
+                                     &mut script_plots,
+-                                );
++                                ) {
++                                    is_connected = false;
++                                }
+                             }
+ 
+                             if let Some(ref mut streamer) = csv_streamer {
+diff --git a/src/plotter.rs b/src/plotter.rs
+index b0200c1..387586c 100644
+--- a/src/plotter.rs
++++ b/src/plotter.rs
+@@ -150,6 +150,8 @@ struct PlotterState {
+     show_help: bool,
+     sensor_scroll: usize,
+     script: Option<ScriptHost>,
++    /// Messages from `comchan::log`, shown in the status bar and written to --log.
++    pending_logs: Vec<String>,
+     pending_writes: Vec<String>,
+ }
+ 
+@@ -242,6 +244,7 @@ impl PlotterState {
+             show_help: false,
+             sensor_scroll: 0,
+             script: None,
++            pending_logs: Vec::new(),
+             pending_writes: Vec::new(),
+         }
+     }
+@@ -263,7 +266,7 @@ impl PlotterState {
+     ) {
+         for action in actions {
+             match action {
+-                ScriptAction::Log(msg) => self.last_error = Some(format!("[script] {msg}")),
++                ScriptAction::Log(msg) => self.pending_logs.push(msg),
+                 ScriptAction::Write(data) => self.pending_writes.push(data),
+                 ScriptAction::Plot { name, value } => plots.push((name, value)),
+             }
+@@ -284,9 +287,15 @@ impl PlotterState {
+ 
+         let mut readings = parse_sensor_data(clean);
+         if let Some(host) = self.script.as_mut() {
+-            let actions = host.on_serial(clean);
++            // Scripts are documented to receive ANSI-stripped lines.
++            let actions = host.on_serial(&crate::monitor::strip_ansi(clean));
+             self.handle_script_actions(actions, &mut readings);
+         }
++        self.ingest_readings(readings, max_points);
++    }
++
++    /// Feed (name, value) pairs into the CSV stream, sensors and export buffers.
++    fn ingest_readings(&mut self, readings: Vec<(String, f64)>, max_points: usize) {
+         if readings.is_empty() {
+             return;
+         }
+@@ -538,8 +547,9 @@ pub fn run_plotter_mode(
+     let mut state = PlotterState::new(config.export_limit, csv_streamer, config.obj_file);
+     if let Some((host, actions)) = script_loaded {
+         state.script = Some(host);
+-        let mut ignored = Vec::new();
+-        state.handle_script_actions(actions, &mut ignored);
++        let mut start_plots = Vec::new();
++        state.handle_script_actions(actions, &mut start_plots);
++        state.ingest_readings(start_plots, config.plot_points);
+     }
+     let mut serial_buf = [0u8; 1024];
+ 
+@@ -722,13 +732,42 @@ pub fn run_plotter_mode(
+             }
+         }
+ 
++        for msg in std::mem::take(&mut state.pending_logs) {
++            if let Some(ref mut writer) = log_writer {
++                let _ = writeln!(writer, "SCRIPT [{}]: {}", get_timestamp(), msg);
++                let _ = writer.flush();
++            }
++            state.last_error = Some(format!("[script] {msg}"));
++        }
++
+         if !state.pending_writes.is_empty() {
+             let writes = std::mem::take(&mut state.pending_writes);
+-            if let Some(p) = port.as_mut() {
+-                for w in writes {
+-                    let _ = p.write_all(w.as_bytes());
++            match port.as_mut() {
++                Some(p) => {
++                    for w in writes {
++                        if let Err(e) = p.write_all(w.as_bytes()) {
++                            state.last_error = Some(format!("[script] write failed: {e}"));
++                            if let Some(ref mut writer) = log_writer {
++                                let _ = writeln!(
++                                    writer,
++                                    "ERROR [{}]: Script write error: {}",
++                                    get_timestamp(),
++                                    e
++                                );
++                                let _ = writer.flush();
++                            }
++                            break;
++                        }
++                        if let Some(ref mut writer) = log_writer {
++                            let _ = writeln!(writer, "TX [{}]: {}", get_timestamp(), w.trim_end());
++                            let _ = writer.flush();
++                        }
++                    }
++                    let _ = p.flush();
++                }
++                None => {
++                    state.last_error = Some("[script] write ignored (no serial port)".to_string());
+                 }
+-                let _ = p.flush();
+             }
+         }
+ 
+diff --git a/src/scripting/mod.rs b/src/scripting/mod.rs
+index 528860b..a42067e 100644
+--- a/src/scripting/mod.rs
++++ b/src/scripting/mod.rs
+@@ -21,12 +21,21 @@ pub enum ScriptAction {
+     Plot { name: String, value: f64 },
+ }
+ 
++/// Result of one script callback: everything the script queued before it
++/// finished (or failed), plus the error if it failed. Actions queued before
++/// an error are still delivered, so a `write` is never silently dropped.
++#[derive(Debug, Default)]
++pub struct ScriptOutput {
++    pub actions: Vec<ScriptAction>,
++    pub error: Option<String>,
++}
++
+ /// Implemented by every scripting backend.
+ pub trait ScriptEngine {
+     /// Called once, right after the script is loaded.
+-    fn on_start(&mut self) -> Result<Vec<ScriptAction>, String>;
++    fn on_start(&mut self) -> ScriptOutput;
+     /// Called for every complete, ANSI-stripped line received.
+-    fn on_serial(&mut self, line: &str) -> Result<Vec<ScriptAction>, String>;
++    fn on_serial(&mut self, line: &str) -> ScriptOutput;
+ }
+ 
+ fn load_engine(path: &str) -> Result<Box<dyn ScriptEngine>, String> {
+@@ -74,27 +83,28 @@ impl ScriptHost {
+             engine,
+             last_error: None,
+         };
+-        let actions = host.engine.on_start()?;
+-        Ok((host, actions))
++        let out = host.engine.on_start();
++        match out.error {
++            Some(e) => Err(format!("on_start failed: {e}")),
++            None => Ok((host, out.actions)),
++        }
+     }
+ 
+     /// Feed one received line to the script.
+-    /// Runtime errors become a `Log` action; identical repeats are suppressed
+-    /// so a broken script can't flood the screen.
++    /// A runtime error is appended as a `Log` action after whatever the script
++    /// queued before failing. Identical consecutive errors are suppressed so a
++    /// broken script can't flood the screen.
+     pub fn on_serial(&mut self, line: &str) -> Vec<ScriptAction> {
+-        match self.engine.on_serial(line) {
+-            Ok(actions) => {
+-                self.last_error = None;
+-                actions
+-            }
+-            Err(e) => {
+-                if self.last_error.as_deref() == Some(e.as_str()) {
+-                    Vec::new()
+-                } else {
+-                    self.last_error = Some(e.clone());
+-                    vec![ScriptAction::Log(format!("script error: {e}"))]
++        let ScriptOutput { mut actions, error } = self.engine.on_serial(line);
++        match error {
++            None => self.last_error = None,
++            Some(e) => {
++                if self.last_error.as_deref() != Some(e.as_str()) {
++                    actions.push(ScriptAction::Log(format!("script error: {e}")));
++                    self.last_error = Some(e);
+                 }
+             }
+         }
++        actions
+     }
+ }
+diff --git a/src/scripting/rhai_engine.rs b/src/scripting/rhai_engine.rs
+index df71789..d3bf330 100644
+--- a/src/scripting/rhai_engine.rs
++++ b/src/scripting/rhai_engine.rs
+@@ -1,21 +1,33 @@
+-use super::{ScriptAction, ScriptEngine};
+-use rhai::{AST, Engine, ImmutableString, Module, Scope};
++use super::{ScriptAction, ScriptEngine, ScriptOutput};
++use rhai::{AST, CallFnOptions, Dynamic, Engine, ImmutableString, Map, Module, Scope};
+ use std::sync::{Arc, Mutex};
+ 
+ type Queue = Arc<Mutex<Vec<ScriptAction>>>;
+ 
++/// Most actions one callback may queue. Anything beyond this is dropped, so a
++/// runaway loop can't exhaust memory before the host drains the queue.
++const MAX_ACTIONS_PER_CALL: usize = 1_000;
++
+ pub struct RhaiScriptEngine {
+     engine: Engine,
+     ast: AST,
+     scope: Scope<'static>,
++    /// Persistent state shared by all callbacks; scripts reach it as `this`.
++    state: Dynamic,
+     queue: Queue,
+     has_on_start: bool,
+-    has_on_serial: bool,
+ }
+ 
+ fn push(queue: &Queue, action: ScriptAction) {
+     if let Ok(mut q) = queue.lock() {
+-        q.push(action);
++        if q.len() < MAX_ACTIONS_PER_CALL {
++            q.push(action);
++        } else if q.len() == MAX_ACTIONS_PER_CALL {
++            // One notice, then silently drop the rest of this call's actions.
++            q.push(ScriptAction::Log(format!(
++                "script queued more than {MAX_ACTIONS_PER_CALL} actions in one call; the rest were dropped"
++            )));
++        }
+     }
+ }
+ 
+@@ -28,7 +40,7 @@ impl RhaiScriptEngine {
+         engine.set_max_operations(1_000_000);
+         engine.set_max_call_levels(32);
+         engine.set_max_expr_depths(64, 32);
+-        engine.set_max_string_size(64 * 1024);
++        engine.set_max_string_size(16 * 1024);
+         engine.set_max_array_size(10_000);
+         engine.set_max_map_size(1_000);
+ 
+@@ -87,23 +99,33 @@ impl RhaiScriptEngine {
+             .map_err(|e| format!("error in '{path}': {e}"))?;
+         let ast = ast.clone_functions_only();
+ 
+-        let has = |name: &str| ast.iter_functions().any(|f| f.name == name);
+-        let has_on_start = has("on_start");
+-        let has_on_serial = has("on_serial");
+-
+-        if !has_on_serial {
++        // Validate the hooks' signatures now instead of failing on every line.
++        let arities = |name: &str| -> Vec<usize> {
++            ast.iter_functions()
++                .filter(|f| f.name == name)
++                .map(|f| f.params.len())
++                .collect()
++        };
++        if !arities("on_serial").contains(&1) {
++            return Err(format!(
++                "'{path}' must define `fn on_serial(line) {{ ... }}` (exactly one parameter)"
++            ));
++        }
++        let start_arities = arities("on_start");
++        if !start_arities.is_empty() && !start_arities.contains(&0) {
+             return Err(format!(
+-                "'{path}' must define `fn on_serial(line) {{ ... }}`"
++                "'{path}': `on_start` must take no parameters: `fn on_start() {{ ... }}`"
+             ));
+         }
++        let has_on_start = !start_arities.is_empty();
+ 
+         Ok(Self {
+             engine,
+             ast,
+             scope,
++            state: Dynamic::from_map(Map::new()),
+             queue,
+             has_on_start,
+-            has_on_serial,
+         })
+     }
+ 
+@@ -113,29 +135,47 @@ impl RhaiScriptEngine {
+             .map(|mut q| std::mem::take(&mut *q))
+             .unwrap_or_default()
+     }
++
++    /// Call a hook with `this` bound to the persistent state map.
++    /// The hook's return value is ignored, so any trailing expression is fine.
++    /// Actions queued before an error are still returned.
++    fn call(&mut self, name: &str, args: impl rhai::FuncArgs) -> ScriptOutput {
++        // Keep anything queued outside a callback (e.g. by top-level `print()`).
++        let mut actions = self.drain();
++
++        let options = CallFnOptions::new()
++            .eval_ast(false)
++            .bind_this_ptr(&mut self.state);
++        let res = self.engine.call_fn_with_options::<Dynamic>(
++            options,
++            &mut self.scope,
++            &self.ast,
++            name,
++            args,
++        );
++
++        actions.extend(self.drain());
++        ScriptOutput {
++            actions,
++            error: res.err().map(|e| e.to_string()),
++        }
++    }
+ }
+ 
+ impl ScriptEngine for RhaiScriptEngine {
+-    fn on_start(&mut self) -> Result<Vec<ScriptAction>, String> {
+-        // Top-level `print()` calls from load time end up here too.
++    fn on_start(&mut self) -> ScriptOutput {
++        // `drain` inside `call` also picks up load-time `print()` output.
+         if self.has_on_start {
+-            self.engine
+-                .call_fn::<()>(&mut self.scope, &self.ast, "on_start", ())
+-                .map_err(|e| e.to_string())?;
++            self.call("on_start", ())
++        } else {
++            ScriptOutput {
++                actions: self.drain(),
++                error: None,
++            }
+         }
+-        Ok(self.drain())
+     }
+ 
+-    fn on_serial(&mut self, line: &str) -> Result<Vec<ScriptAction>, String> {
+-        if !self.has_on_serial {
+-            return Ok(Vec::new());
+-        }
+-        let res =
+-            self.engine
+-                .call_fn::<()>(&mut self.scope, &self.ast, "on_serial", (line.to_string(),));
+-        // Always drain so a failed call can't leak stale actions into the next one.
+-        let actions = self.drain();
+-        res.map_err(|e| e.to_string())?;
+-        Ok(actions)
++    fn on_serial(&mut self, line: &str) -> ScriptOutput {
++        self.call("on_serial", (line.to_string(),))
+     }
+ }

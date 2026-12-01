@@ -21,12 +21,21 @@ pub enum ScriptAction {
     Plot { name: String, value: f64 },
 }
 
+/// Result of one script callback: everything the script queued before it
+/// finished (or failed), plus the error if it failed. Actions queued before
+/// an error are still delivered, so a `write` is never silently dropped.
+#[derive(Debug, Default)]
+pub struct ScriptOutput {
+    pub actions: Vec<ScriptAction>,
+    pub error: Option<String>,
+}
+
 /// Implemented by every scripting backend.
 pub trait ScriptEngine {
     /// Called once, right after the script is loaded.
-    fn on_start(&mut self) -> Result<Vec<ScriptAction>, String>;
+    fn on_start(&mut self) -> ScriptOutput;
     /// Called for every complete, ANSI-stripped line received.
-    fn on_serial(&mut self, line: &str) -> Result<Vec<ScriptAction>, String>;
+    fn on_serial(&mut self, line: &str) -> ScriptOutput;
 }
 
 fn load_engine(path: &str) -> Result<Box<dyn ScriptEngine>, String> {
@@ -74,27 +83,28 @@ impl ScriptHost {
             engine,
             last_error: None,
         };
-        let actions = host.engine.on_start()?;
-        Ok((host, actions))
+        let out = host.engine.on_start();
+        match out.error {
+            Some(e) => Err(format!("on_start failed: {e}")),
+            None => Ok((host, out.actions)),
+        }
     }
 
     /// Feed one received line to the script.
-    /// Runtime errors become a `Log` action; identical repeats are suppressed
-    /// so a broken script can't flood the screen.
+    /// A runtime error is appended as a `Log` action after whatever the script
+    /// queued before failing. Identical consecutive errors are suppressed so a
+    /// broken script can't flood the screen.
     pub fn on_serial(&mut self, line: &str) -> Vec<ScriptAction> {
-        match self.engine.on_serial(line) {
-            Ok(actions) => {
-                self.last_error = None;
-                actions
-            }
-            Err(e) => {
-                if self.last_error.as_deref() == Some(e.as_str()) {
-                    Vec::new()
-                } else {
-                    self.last_error = Some(e.clone());
-                    vec![ScriptAction::Log(format!("script error: {e}"))]
+        let ScriptOutput { mut actions, error } = self.engine.on_serial(line);
+        match error {
+            None => self.last_error = None,
+            Some(e) => {
+                if self.last_error.as_deref() != Some(e.as_str()) {
+                    actions.push(ScriptAction::Log(format!("script error: {e}")));
+                    self.last_error = Some(e);
                 }
             }
         }
+        actions
     }
 }

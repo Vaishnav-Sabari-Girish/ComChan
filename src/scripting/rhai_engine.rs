@@ -1,21 +1,33 @@
-use super::{ScriptAction, ScriptEngine};
-use rhai::{AST, Engine, ImmutableString, Module, Scope};
+use super::{ScriptAction, ScriptEngine, ScriptOutput};
+use rhai::{AST, CallFnOptions, Dynamic, Engine, ImmutableString, Map, Module, Scope};
 use std::sync::{Arc, Mutex};
 
 type Queue = Arc<Mutex<Vec<ScriptAction>>>;
+
+/// Most actions one callback may queue. Anything beyond this is dropped, so a
+/// runaway loop can't exhaust memory before the host drains the queue.
+const MAX_ACTIONS_PER_CALL: usize = 1_000;
 
 pub struct RhaiScriptEngine {
     engine: Engine,
     ast: AST,
     scope: Scope<'static>,
+    /// Persistent state shared by all callbacks; scripts reach it as `this`.
+    state: Dynamic,
     queue: Queue,
     has_on_start: bool,
-    has_on_serial: bool,
 }
 
 fn push(queue: &Queue, action: ScriptAction) {
     if let Ok(mut q) = queue.lock() {
-        q.push(action);
+        if q.len() < MAX_ACTIONS_PER_CALL {
+            q.push(action);
+        } else if q.len() == MAX_ACTIONS_PER_CALL {
+            // One notice, then silently drop the rest of this call's actions.
+            q.push(ScriptAction::Log(format!(
+                "script queued more than {MAX_ACTIONS_PER_CALL} actions in one call; the rest were dropped"
+            )));
+        }
     }
 }
 
@@ -28,7 +40,7 @@ impl RhaiScriptEngine {
         engine.set_max_operations(1_000_000);
         engine.set_max_call_levels(32);
         engine.set_max_expr_depths(64, 32);
-        engine.set_max_string_size(64 * 1024);
+        engine.set_max_string_size(16 * 1024);
         engine.set_max_array_size(10_000);
         engine.set_max_map_size(1_000);
 
@@ -87,23 +99,33 @@ impl RhaiScriptEngine {
             .map_err(|e| format!("error in '{path}': {e}"))?;
         let ast = ast.clone_functions_only();
 
-        let has = |name: &str| ast.iter_functions().any(|f| f.name == name);
-        let has_on_start = has("on_start");
-        let has_on_serial = has("on_serial");
-
-        if !has_on_serial {
+        // Validate the hooks' signatures now instead of failing on every line.
+        let arities = |name: &str| -> Vec<usize> {
+            ast.iter_functions()
+                .filter(|f| f.name == name)
+                .map(|f| f.params.len())
+                .collect()
+        };
+        if !arities("on_serial").contains(&1) {
             return Err(format!(
-                "'{path}' must define `fn on_serial(line) {{ ... }}`"
+                "'{path}' must define `fn on_serial(line) {{ ... }}` (exactly one parameter)"
             ));
         }
+        let start_arities = arities("on_start");
+        if !start_arities.is_empty() && !start_arities.contains(&0) {
+            return Err(format!(
+                "'{path}': `on_start` must take no parameters: `fn on_start() {{ ... }}`"
+            ));
+        }
+        let has_on_start = !start_arities.is_empty();
 
         Ok(Self {
             engine,
             ast,
             scope,
+            state: Dynamic::from_map(Map::new()),
             queue,
             has_on_start,
-            has_on_serial,
         })
     }
 
@@ -113,29 +135,47 @@ impl RhaiScriptEngine {
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default()
     }
+
+    /// Call a hook with `this` bound to the persistent state map.
+    /// The hook's return value is ignored, so any trailing expression is fine.
+    /// Actions queued before an error are still returned.
+    fn call(&mut self, name: &str, args: impl rhai::FuncArgs) -> ScriptOutput {
+        // Keep anything queued outside a callback (e.g. by top-level `print()`).
+        let mut actions = self.drain();
+
+        let options = CallFnOptions::new()
+            .eval_ast(false)
+            .bind_this_ptr(&mut self.state);
+        let res = self.engine.call_fn_with_options::<Dynamic>(
+            options,
+            &mut self.scope,
+            &self.ast,
+            name,
+            args,
+        );
+
+        actions.extend(self.drain());
+        ScriptOutput {
+            actions,
+            error: res.err().map(|e| e.to_string()),
+        }
+    }
 }
 
 impl ScriptEngine for RhaiScriptEngine {
-    fn on_start(&mut self) -> Result<Vec<ScriptAction>, String> {
-        // Top-level `print()` calls from load time end up here too.
+    fn on_start(&mut self) -> ScriptOutput {
+        // `drain` inside `call` also picks up load-time `print()` output.
         if self.has_on_start {
-            self.engine
-                .call_fn::<()>(&mut self.scope, &self.ast, "on_start", ())
-                .map_err(|e| e.to_string())?;
+            self.call("on_start", ())
+        } else {
+            ScriptOutput {
+                actions: self.drain(),
+                error: None,
+            }
         }
-        Ok(self.drain())
     }
 
-    fn on_serial(&mut self, line: &str) -> Result<Vec<ScriptAction>, String> {
-        if !self.has_on_serial {
-            return Ok(Vec::new());
-        }
-        let res =
-            self.engine
-                .call_fn::<()>(&mut self.scope, &self.ast, "on_serial", (line.to_string(),));
-        // Always drain so a failed call can't leak stale actions into the next one.
-        let actions = self.drain();
-        res.map_err(|e| e.to_string())?;
-        Ok(actions)
+    fn on_serial(&mut self, line: &str) -> ScriptOutput {
+        self.call("on_serial", (line.to_string(),))
     }
 }
