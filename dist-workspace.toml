@@ -2,7 +2,7 @@
 members = ["cargo:."]
 
 [dist]
-cargo-dist-version = "0.32.0"
+cargo-dist-version = "0.34.0"
 ci = "github"
 create-release = false
 allow-dirty = ["ci"]
@@ -15,7 +15,7 @@ targets = [
 ]
 
 # Tell the native cargo-dist builder to append `--features ratty`
-features = ["ratty", "ble"]
+features = ["ratty", "ble", "rhai"]
 
 [dist.dependencies.apt]
 pkg-config = "*"
