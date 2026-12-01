@@ -30,8 +30,8 @@ Choose your preferred installation method:
 # Install from source (Standard Braille Engine)
 cargo install comchan
 
-# Install with Hardware-Accelerated 3D support (Ratty Terminal) and BLE
-cargo install comchan --features ratty,ble
+# Install with Hardware-Accelerated 3D support (Ratty Terminal),BLE and Rhai scripting
+cargo install comchan --features ratty,ble,rhai
 
 
 ```
@@ -79,9 +79,9 @@ paru -S comchan-bin
 ```
 
 > [!NOTE]
-> The binary is packaged with the `ratty` and `ble` features enabled, which
-> means you can install the binary if your machine is unable to compile
-> `comchan` with the `ratty` and `ble` features.
+> The binary is packaged with the `ratty`, `ble` and `rhai` features enabled,
+> which means you can install the binary if your machine is unable to compile
+> `comchan` with the `ratty`, `ble` and `rhai` features.
 
 ### Using `elda`
 
@@ -90,7 +90,6 @@ paru -S comchan-bin
 
 ```bash
 elda i https://github.com/Vaishnav-Sabari-Girish/ComChan
-
 
 ```
 
@@ -107,7 +106,7 @@ git clone https://github.com/Vaishnav-Sabari-Girish/ComChan.git
 
 # Build and run with all features
 cd ComChan
-cargo run --release --features ble,ratty -- --version
+cargo run --release --features ble,ratty,rhai -- --version
 
 
 ```
@@ -165,6 +164,7 @@ Options:
       --plot                           Launch the serial plotter
   -c, --config <CONFIG_FILE>           Path to config file
   -x, --hex                            Display incoming data in hex dump format
+      --script <SCRIPT>                Run a Rhai script (.rhai) on every received line
   -h, --help                           Print help
   -V, --version                        Print version
   # ... (and many more)
@@ -244,6 +244,58 @@ comchan --port /dev/ttyUSB0 --baud 115200 --plot
 
 ```
 
+### Scripting (Rhai)
+
+ComChan can run a [Rhai](https://rhai.rs) script on every line it receives, so
+you can parse custom protocols, transform values, react to data and send
+replies without recompiling. Scripting is optional and needs the `rhai`
+feature (`cargo install comchan --features rhai`).
+
+```bash
+comchan -p /dev/ttyUSB0 -r 115200 --script telemetry.rhai
+
+# Try it without hardware
+comchan --simulate --plot --script examples/scripting/telemetry.rhai
+
+
+```
+
+```rust
+fn on_serial(line) {
+    if !line.starts_with("Temperature:") { return; }
+
+    let raw = line.split(":")[1];
+    raw.trim();
+    let temp = parse_float(raw);
+
+    comchan::plot("temp_c", temp);
+
+    if temp > 40.0 {
+        comchan::log("too hot: " + temp);
+        comchan::write("FAN:ON\n");
+    }
+}
+```
+
+See [`examples/scripting/telemetry.rhai`](./examples/scripting/telemetry.rhai)
+for a fuller version with error handling and state.
+
+* `fn on_serial(line)` - **required**. Called for every complete line
+  (ANSI codes stripped).
+* `fn on_start()` - optional. Called once after the script loads.
+* `comchan::log(message)` - print a message (also written to `--log`).
+* `comchan::write(data)` - send raw text over the serial port. Include the
+  `\n` yourself if the device needs it.
+* `comchan::plot(name, value)` - add a value to a named plot series.
+* `this` - a map that persists between calls, for keeping state.
+
+> [!NOTE]
+> Scripts work in the plotter (`--plot`) with every input, and in the normal
+> monitor for serial and `--simulate`. They are not supported in `--tui` or
+> dual-port mode yet. In the normal monitor `plot` values only go to the
+> `--csv` file, whose columns are fixed by the first row written. Each call is
+> limited to 1,000,000 operations so a runaway script cannot freeze ComChan.
+
 ---
 
 ## Features
@@ -274,6 +326,9 @@ files.
 * **Export Plot to SVG** - Save visualizations as high-quality SVGs.
 * **Hardware Simulation** - Generate mock sensor data for testing without
 hardware.
+* **Rhai Scripting** - Parse custom protocols, transform and plot values and
+  reply over serial with a `.rhai` script (`--script`, needs the `rhai`
+  feature).
 * **Detach from running session**: Users can now detach from a running session,
   flash new code and return to the session without having to run `comchan` from
   scratch.
