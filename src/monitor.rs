@@ -92,7 +92,9 @@ impl Drop for PendingScriptWrites {
 ///
 /// If a serial write fails, that write and every later write are returned
 /// unsent (log and plot actions are still applied), so the caller can mark the
-/// connection lost and re-queue them for the next connection.
+/// connection lost and re-queue them for the next connection. For the write
+/// that failed, only the bytes the device has not received yet are returned
+/// (a partial write is not repeated); later writes are returned whole.
 fn apply_script_actions(
     actions: Vec<ScriptAction>,
     mut port: Option<&mut Box<dyn serialport::SerialPort>>,
