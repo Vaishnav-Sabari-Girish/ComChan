@@ -296,6 +296,9 @@ for a fuller version with error handling and state.
 > `--csv` file, whose columns are fixed by the first row written. Each call is
 > limited to 1,000,000 operations so a runaway script cannot freeze ComChan.
 
+For detailed information on Scripting, check out the Wiki page here:
+<https://github.com/Vaishnav-Sabari-Girish/ComChan/wiki/Scripting>
+
 ---
 
 ## Features
