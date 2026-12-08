@@ -1,4 +1,56 @@
 
+## v0.16.0 - 2026-12-08
+
+
+
+
+
+
+
+### :rocket: New features
+
+- **(rhai_scripting)** Add RHAI scripting capabilities
+
+- **(monitor)** Add scrollable TUI mode with search via --tui
+
+
+
+
+
+
+### :bug: Bug fixes
+
+- **(export,tui)** Recover CSV headers on resume and fix strip_ansi
+
+- **(tui,export)** Harden ANSI stripping and CSV export paths
+
+- **(tui)** Harden TUI monitor parity with classic monitor
+
+- **(star-history)** Star-history CI added
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+### :art: Styling
+
+- **(lint)** Lint warnings
+
+
+
+
+
+
+
 ## v0.15.0 - 2026-08-26
 
 
