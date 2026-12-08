@@ -55,15 +55,11 @@ For Arch Linux users, ComChan is available in the AUR (thanks to
 yay -S comchan
 ## Using paru 
 paru -S comchan
-
-# ComChan with 3D (no BLE) 
-## Using yay 
-yay -S comchan-ratty
-## Using paru
-paru -S comchan-ratty
-
-
 ```
+
+> [!IMPORTANT]
+> As of `v0.16.0`, the `comchan-ratty` package has been deleted and the
+> `comchan` package itself enables all the features when installing.
 
 ### The Binary
 
@@ -74,7 +70,6 @@ cargo binstall comchan
 # AUR 
 yay -S comchan-bin
 paru -S comchan-bin
-
 
 ```
 
@@ -106,7 +101,7 @@ git clone https://github.com/Vaishnav-Sabari-Girish/ComChan.git
 
 # Build and run with all features
 cd ComChan
-cargo run --release --features ble,ratty,rhai -- --version
+cargo run --release --all-features -- --version
 
 
 ```
@@ -184,8 +179,6 @@ ComChan supports streaming data wirelessly from BLE-enabled embedded devices
 ```bash
 # Start ComChan in BLE mode to scan and connect to a peripheral
 comchan --ble
-
-
 ```
 
 ComChan will scan for devices, prompt you to select your target, and
@@ -197,8 +190,6 @@ stream is active.
 
 ```bash
 comchan -p /dev/ttyUSB0 -r 115200
-
-
 ```
 
 ### Dual Monitor Side-by-Side View
@@ -211,8 +202,6 @@ comchan -p /dev/ttyUSB0 /dev/ttyUSB1 -r 115200
 
 # Test it out using the built-in simulator!
 comchan --simulate -p mock1 mock2
-
-
 ```
 
 > [!TIP]
@@ -229,8 +218,6 @@ directly from your microcontroller's memory via SWD.
 
 ```bash
 comchan --rtt --elf path/to/firmware.elf --chip nRF52840_xxAA
-
-
 ```
 
 ### Plotter & 3D Spatial Telemetry
@@ -240,8 +227,6 @@ Line Chart and the 3D Telemetry Dashboard.
 
 ```bash
 comchan --port /dev/ttyUSB0 --baud 115200 --plot
-
-
 ```
 
 ### Scripting (Rhai)
@@ -256,8 +241,6 @@ comchan -p /dev/ttyUSB0 -r 115200 --script telemetry.rhai
 
 # Try it without hardware
 comchan --simulate --plot --script examples/scripting/telemetry.rhai
-
-
 ```
 
 ```rust
