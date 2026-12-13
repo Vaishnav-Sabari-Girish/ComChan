@@ -52,7 +52,6 @@ For Arch Linux users, ComChan is available in the AUR (thanks to
 [orhun](https://github.com/orhun)!):
 
 ```bash
-# ComChan with default features (No 3D/BLE)
 ## Using yay
 yay -S comchan
 ## Using paru 
@@ -62,6 +61,22 @@ paru -S comchan
 > [!IMPORTANT]
 > As of `v0.16.0`, the `comchan-ratty` package has been deleted and the
 > `comchan` package itself enables all the features when installing.
+
+### Fedora COPR
+
+[![Copr build status](https://copr.fedorainfracloud.org/coprs/vaishnavs/ComChan/package/comchan/status_image/last_build.png)](https://copr.fedorainfracloud.org/coprs/vaishnavs/ComChan/package/comchan/)
+
+ComChan is now available in the Fedora COPR repository. Install it using the
+below steps
+
+```bash
+sudo dnf copr enable vaishnavs/comchan
+sudo dnf install comchan
+```
+
+> [!WARNING]
+> The COPR build enables the `ble` and `rhai` features. The ratty feature is not
+> included; install with `cargo install comchan --all-features` if you need it.
 
 ### The Binary
 
