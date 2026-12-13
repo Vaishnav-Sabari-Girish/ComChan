@@ -7,12 +7,13 @@ outdir ?= $(CURDIR)
 DNF    ?= dnf
 
 NAME         := comchan
-VERSION      := $(shell awk '/^Version:/ {print $$2; exit}' $(spec))
+VERSION      := 0.16.0 
 UPSTREAM_DIR := ComChan-$(VERSION)
 SRC_URL      := https://github.com/Vaishnav-Sabari-Girish/ComChan/archive/refs/tags/v$(VERSION).tar.gz
 
 .PHONY: srpm
 srpm:
+> @echo "spec=$(spec) VERSION=$(VERSION) URL=$(SRC_URL)"
 > $(DNF) -y install cargo rust rpm-build curl tar xz git gcc
 > curl -fsSL -o $(NAME)-$(VERSION).tar.gz $(SRC_URL)
 > tar -xzf $(NAME)-$(VERSION).tar.gz
