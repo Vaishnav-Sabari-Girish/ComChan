@@ -8,7 +8,7 @@ SPEC_FILE := $(CURDIR)/comchan.spec
 outdir    ?= $(CURDIR)
 
 NAME         := comchan
-VERSION      := 0.16.0 
+VERSION      := 0.16.0
 UPSTREAM_DIR := ComChan-$(VERSION)
 SRC_URL      := https://github.com/Vaishnav-Sabari-Girish/ComChan/archive/refs/tags/v$(VERSION).tar.gz
 
