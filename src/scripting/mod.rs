@@ -6,11 +6,14 @@
 
 use std::path::Path;
 
+#[cfg(feature = "lua")]
+mod lua_engine;
+
 #[cfg(feature = "rhai")]
 mod rhai_engine;
 
 /// Something a script asked ComChan to do.
-#[cfg_attr(not(feature = "rhai"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "rhai", feature = "lua")), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptAction {
     /// Print a message to the user.
@@ -60,9 +63,22 @@ fn load_engine(path: &str) -> Result<Box<dyn ScriptEngine>, String> {
                 )
             }
         }
-        "lua" => Err("Lua scripting is not supported yet".to_string()),
+        "lua" => {
+            #[cfg(feature = "lua")]
+            {
+                let engine = lua_engine::LuaScriptEngine::from_file(path)?;
+                Ok(Box::new(engine))
+            }
+            #[cfg(not(feature = "lua"))]
+            {
+                Err(
+                    "this build of ComChan has no lua support; rebuild with `--features lua`"
+                        .to_string(),
+                )
+            }
+        }
         _ => Err(format!(
-            "unsupported script type '{}' (expected .rhai)",
+            "unsupported script type '{}' (expected .rhai or .lua)",
             path
         )),
     }

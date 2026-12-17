@@ -341,7 +341,7 @@ pub struct Args {
 
     #[arg(
         long = "script",
-        help = "Path to a script (.rhai) run on every received line"
+        help = "Path to a script (.rhai or .lua) run on every received line"
     )]
     pub script: Option<String>,
 }
