@@ -3,11 +3,31 @@ use mlua::{HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Value, VmState};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-type Queue = Arc<Mutex<Vec<ScriptAction>>>;
+/// Actions queued by the script during one callback, plus how many payload
+/// bytes they hold.
+#[derive(Default)]
+struct Sink {
+    actions: Vec<ScriptAction>,
+    bytes: usize,
+    overflowed: bool,
+}
+
+type Queue = Arc<Mutex<Sink>>;
 
 /// Most actions one callback may queue. Anything beyond this is dropped, so a
 /// runaway loop can't exhaust memory before the host drains the queue.
 const MAX_ACTIONS_PER_CALL: usize = 1_000;
+
+/// Largest single string a script may hand to `log`/`write`/`plot`/`print`.
+/// Checked on the Lua string *before* it is copied into Rust memory, so the
+/// Lua memory limit can't be sidestepped by copying a big string many times.
+const MAX_ACTION_BYTES: usize = 16 * 1024;
+
+/// Total payload bytes one callback may queue, across all action types.
+const MAX_QUEUED_BYTES: usize = 256 * 1024;
+
+/// Longest script error message kept (an `error(huge_string)` is truncated).
+const MAX_ERROR_CHARS: usize = 1_024;
 
 /// The VM hook fires every `HOOK_STEP` instructions; a callback may run for at
 /// most `MAX_HOOK_TICKS` of them (~1,000,000 instructions) before it is aborted.
@@ -24,17 +44,40 @@ pub struct LuaScriptEngine {
     has_on_start: bool,
 }
 
-fn push(queue: &Queue, action: ScriptAction) {
-    if let Ok(mut q) = queue.lock() {
-        if q.len() < MAX_ACTIONS_PER_CALL {
-            q.push(action);
-        } else if q.len() == MAX_ACTIONS_PER_CALL {
-            // One notice, then silently drop the rest of this call's actions.
-            q.push(ScriptAction::Log(format!(
-                "script queued more than {MAX_ACTIONS_PER_CALL} actions in one call; the rest were dropped"
-            )));
-        }
+fn action_size(action: &ScriptAction) -> usize {
+    match action {
+        ScriptAction::Log(s) | ScriptAction::Write(s) => s.len(),
+        ScriptAction::Plot { name, .. } => name.len() + std::mem::size_of::<f64>(),
     }
+}
+
+fn push(queue: &Queue, action: ScriptAction) {
+    let Ok(mut q) = queue.lock() else { return };
+    if q.overflowed {
+        return;
+    }
+    let size = action_size(&action);
+    if q.actions.len() >= MAX_ACTIONS_PER_CALL || q.bytes + size > MAX_QUEUED_BYTES {
+        // One notice, then silently drop the rest of this call's actions.
+        q.overflowed = true;
+        q.actions.push(ScriptAction::Log(format!(
+            "script queued more than {MAX_ACTIONS_PER_CALL} actions or {MAX_QUEUED_BYTES} bytes in one call; the rest were dropped"
+        )));
+        return;
+    }
+    q.bytes += size;
+    q.actions.push(action);
+}
+
+/// Copy a Lua string into Rust, refusing oversized ones *before* the copy.
+fn bounded(s: &mlua::LuaString, what: &str) -> mlua::Result<String> {
+    let len = s.as_bytes().len();
+    if len > MAX_ACTION_BYTES {
+        return Err(mlua::Error::runtime(format!(
+            "{what} is too large ({len} bytes, max {MAX_ACTION_BYTES})"
+        )));
+    }
+    Ok(String::from(&*s.to_str()?))
 }
 
 impl LuaScriptEngine {
@@ -45,7 +88,7 @@ impl LuaScriptEngine {
     }
 
     fn from_source(path: &str, src: &str) -> Result<Self, String> {
-        let queue: Queue = Arc::new(Mutex::new(Vec::new()));
+        let queue: Queue = Arc::new(Mutex::new(Sink::default()));
         let ticks = Arc::new(AtomicU32::new(0));
 
         // No io / os / package / debug: a script can parse and react, not touch
@@ -128,8 +171,8 @@ impl LuaScriptEngine {
         let q = queue.clone();
         api.set(
             "log",
-            lua.create_function(move |_, msg: String| {
-                push(&q, ScriptAction::Log(msg));
+            lua.create_function(move |_, msg: mlua::LuaString| {
+                push(&q, ScriptAction::Log(bounded(&msg, "log message")?));
                 Ok(())
             })?,
         )?;
@@ -137,8 +180,8 @@ impl LuaScriptEngine {
         let q = queue.clone();
         api.set(
             "write",
-            lua.create_function(move |_, data: String| {
-                push(&q, ScriptAction::Write(data));
+            lua.create_function(move |_, data: mlua::LuaString| {
+                push(&q, ScriptAction::Write(bounded(&data, "write data")?));
                 Ok(())
             })?,
         )?;
@@ -146,7 +189,8 @@ impl LuaScriptEngine {
         let q = queue.clone();
         api.set(
             "plot",
-            lua.create_function(move |_, (name, value): (String, f64)| {
+            lua.create_function(move |_, (name, value): (mlua::LuaString, f64)| {
+                let name = bounded(&name, "plot name")?;
                 push(&q, ScriptAction::Plot { name, value });
                 Ok(())
             })?,
@@ -159,6 +203,18 @@ impl LuaScriptEngine {
         globals.set(
             "print",
             lua.create_function(move |_, args: MultiValue| {
+                // Check sizes first so nothing big is copied into Rust.
+                let mut total = 0usize;
+                for v in args.iter() {
+                    if let Value::String(s) = v {
+                        total += s.as_bytes().len();
+                    }
+                }
+                if total > MAX_ACTION_BYTES {
+                    return Err(mlua::Error::runtime(format!(
+                        "print output is too large ({total} bytes, max {MAX_ACTION_BYTES})"
+                    )));
+                }
                 let line = args
                     .iter()
                     .map(|v| match v {
@@ -178,7 +234,11 @@ impl LuaScriptEngine {
     fn drain(&self) -> Vec<ScriptAction> {
         self.queue
             .lock()
-            .map(|mut q| std::mem::take(&mut *q))
+            .map(|mut q| {
+                q.bytes = 0;
+                q.overflowed = false;
+                std::mem::take(&mut q.actions)
+            })
             .unwrap_or_default()
     }
 
@@ -200,7 +260,13 @@ impl LuaScriptEngine {
         actions.extend(self.drain());
         ScriptOutput {
             actions,
-            error: res.err().map(|e| e.to_string()),
+            error: res.err().map(|e| {
+                let msg = e.to_string();
+                match msg.char_indices().nth(MAX_ERROR_CHARS) {
+                    Some((i, _)) => format!("{}... (truncated)", &msg[..i]),
+                    None => msg,
+                }
+            }),
         }
     }
 }

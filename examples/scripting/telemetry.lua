@@ -11,8 +11,11 @@ function on_start()
 end
 
 function on_serial(line)
-	-- "Temperature: 21.5, Humidity: ..." -> 21.5
-	local temp = tonumber(line:match("^Temperature:%s*([%-%d%.]+)"))
+	-- "Temperature: 21.5, Humidity: ..." -> the text up to the first comma.
+	-- tonumber() must accept all of it (surrounding spaces are fine), so noisy
+	-- input like "45oops" is rejected instead of read as 45.
+	local raw = line:match("^Temperature:([^,]*)")
+	local temp = raw and tonumber(raw)
 
 	-- Ignore truncated or noisy lines instead of raising a script error.
 	if not temp then

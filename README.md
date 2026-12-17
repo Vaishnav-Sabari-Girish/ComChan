@@ -302,7 +302,7 @@ See [`examples/scripting/telemetry.rhai`](./examples/scripting/telemetry.rhai)
 for a fuller version with error handling and state.
 
 * `fn on_serial(line)` - **required**. Called for every complete line
-  (ANSI codes stripped). In Lua: `function on_serial` line.
+  (ANSI codes stripped). In Lua: `function on_serial(line) ... end`.
 * `fn on_start()` - optional. Called once after the script loads.
 * `comchan::log(message)` / Lua (`comchan.log(message)`) - print a message (also
   written to `--log`).
