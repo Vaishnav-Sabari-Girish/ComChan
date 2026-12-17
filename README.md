@@ -30,8 +30,8 @@ Choose your preferred installation method:
 # Install from source (Standard Braille Engine)
 cargo install comchan
 
-# Install with Hardware-Accelerated 3D support (Ratty Terminal),BLE and Rhai scripting
-cargo install comchan --features ratty,ble,rhai
+# Install with all features (Hardware-Accelerated 3D support (Ratty), BLE, Rhai and Lua scripting) 
+cargo install comchan --all-features
 
 
 ```
@@ -91,9 +91,9 @@ paru -S comchan-bin
 ```
 
 > [!NOTE]
-> The binary is packaged with the `ratty`, `ble` and `rhai` features enabled,
-> which means you can install the binary if your machine is unable to compile
-> `comchan` with the `ratty`, `ble` and `rhai` features.
+> The binary is packaged with the `ratty`, `ble`, `rhai` and `lua` features
+> enabled, which means you can install the binary if your machine is unable to
+> compile `comchan` with the `ratty`, `ble`, `rhai` and `lua` features.
 
 ### Using `elda`
 
@@ -246,18 +246,21 @@ Line Chart and the 3D Telemetry Dashboard.
 comchan --port /dev/ttyUSB0 --baud 115200 --plot
 ```
 
-### Scripting (Rhai)
+### Scripting (Rhai/Lua)
 
-ComChan can run a [Rhai](https://rhai.rs) script on every line it receives, so
-you can parse custom protocols, transform values, react to data and send
-replies without recompiling. Scripting is optional and needs the `rhai`
-feature (`cargo install comchan --features rhai`).
+ComChan can run a [Rhai](https://rhai.rs) or [Lua](https://www.lua.org) (5.4)
+script on every line it receives, so you can parse custom protocols, transform
+values, react to data and send replies without recompiling. The engine is
+picked by file extension. Scripting is optional and needs the `rhai` and/or
+`lua` feature (`cargo install comchan --features rhai,lua`).
 
 ```bash
 comchan -p /dev/ttyUSB0 -r 115200 --script telemetry.rhai
+comchan -p /dev/ttyUSB0 -r 115200 --script telemetry.lua
 
 # Try it without hardware
 comchan --simulate --plot --script examples/scripting/telemetry.rhai
+comchan --simulate --plot --script examples/scripting/telemetry.lua
 ```
 
 ```rust
@@ -277,24 +280,46 @@ fn on_serial(line) {
 }
 ```
 
+The same script in Lua
+
+[`examples/scripting/telemetry.lua`](./examples/scripting/telemetry.lua)):
+
+```lua
+function on_serial(line)
+    local temp = tonumber(line:match("^Temperature:%s*([%-%d%.]+)"))
+    if not temp then return end
+
+    comchan.plot("temp_c", temp)
+
+    if temp > 40 then
+        comchan.log("too hot: " .. temp)
+        comchan.write("FAN:ON\n")
+    end
+end
+```
+
 See [`examples/scripting/telemetry.rhai`](./examples/scripting/telemetry.rhai)
 for a fuller version with error handling and state.
 
 * `fn on_serial(line)` - **required**. Called for every complete line
-  (ANSI codes stripped).
+  (ANSI codes stripped). In Lua: `function on_serial` line.
 * `fn on_start()` - optional. Called once after the script loads.
-* `comchan::log(message)` - print a message (also written to `--log`).
-* `comchan::write(data)` - send raw text over the serial port. Include the
-  `\n` yourself if the device needs it.
-* `comchan::plot(name, value)` - add a value to a named plot series.
-* `this` - a map that persists between calls, for keeping state.
+* `comchan::log(message)` / Lua (`comchan.log(message)`) - print a message (also
+  written to `--log`).
+* `comchan::write(data)` / Lua (`comchan.write(message)`) - send raw text over
+  the serial port. Include the `\n` yourself if the device needs it.
+* `comchan::plot(name, value)` / Lua (`comchan.plot(name, value)`) - add a value
+  to a named plot series.
+* `this` (Rhai only) - a map that persists between calls, for keeping state.
 
 > [!NOTE]
 > Scripts work in the plotter (`--plot`) with every input, and in the normal
 > monitor for serial and `--simulate`. They are not supported in `--tui` or
 > dual-port mode yet. In the normal monitor `plot` values only go to the
 > `--csv` file, whose columns are fixed by the first row written. Each call is
-> limited to 1,000,000 operations so a runaway script cannot freeze ComChan.
+> limited to about 1,000,000 operations (Lua: VM instructions) so a runaway
+> script cannot freeze ComChan. Lua scripts have no `io`, `os`, `package`,
+> `debug`, `load` or `dofile`, and are capped at 16 MiB of memory.
 
 For detailed information on Scripting, check out the Wiki page here:
 <https://github.com/Vaishnav-Sabari-Girish/ComChan/wiki/Scripting>
@@ -329,9 +354,9 @@ files.
 * **Export Plot to SVG** - Save visualizations as high-quality SVGs.
 * **Hardware Simulation** - Generate mock sensor data for testing without
 hardware.
-* **Rhai Scripting** - Parse custom protocols, transform and plot values and
-  reply over serial with a `.rhai` script (`--script`, needs the `rhai`
-  feature).
+* **Rhai / Lua Scripting** - Parse custom protocols, transform and plot values
+  and reply over serial with a `.rhai` or `.lua` script (`--script`, needs the
+  `rhai` / `lua` feature).
 * **Detach from running session**: Users can now detach from a running session,
   flash new code and return to the session without having to run `comchan` from
   scratch.
