@@ -74,9 +74,9 @@ sudo dnf copr enable vaishnavs/comchan
 sudo dnf install comchan
 ```
 
-> [!WARNING]
-> The COPR build enables the `ble` and `rhai` features. The ratty feature is not
-> included; install with `cargo install comchan --all-features` if you need it.
+> [!NOTE]
+> The COPR package now ships the pre-built binary from GitHub releases, so even
+> the `ratty` feature is enabled now
 
 ### The Binary
 
