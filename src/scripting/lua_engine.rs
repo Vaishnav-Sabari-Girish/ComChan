@@ -263,7 +263,19 @@ impl LuaScriptEngine {
             error: res.err().map(|e| {
                 let msg = e.to_string();
                 match msg.char_indices().nth(MAX_ERROR_CHARS) {
-                    Some((i, _)) => format!("{}... (truncated)", &msg[..i]),
+                    Some((i, _)) => {
+                        // Fingerprint the full message so the host's
+                        // consecutive-error dedup still tells apart distinct
+                        // errors that share the same first MAX_ERROR_CHARS.
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        std::hash::Hash::hash(&msg, &mut h);
+                        format!(
+                            "{}... (truncated, {} bytes, #{:016x})",
+                            &msg[..i],
+                            msg.len(),
+                            std::hash::Hasher::finish(&h)
+                        )
+                    }
                     None => msg,
                 }
             }),

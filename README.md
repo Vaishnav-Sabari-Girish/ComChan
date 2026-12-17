@@ -282,7 +282,7 @@ fn on_serial(line) {
 
 The same script in Lua
 
-[`examples/scripting/telemetry.lua`](./examples/scripting/telemetry.lua)):
+[`examples/scripting/telemetry.lua](./examples/scripting/telemetry.lua)):
 
 ```lua
 function on_serial(line)

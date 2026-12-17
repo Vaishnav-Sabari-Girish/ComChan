@@ -18,7 +18,9 @@ function on_serial(line)
 	local temp = raw and tonumber(raw)
 
 	-- Ignore truncated or noisy lines instead of raising a script error.
-	if not temp then
+	-- tonumber() also yields nan (LuaJIT) and +/-inf (e.g. "1e999"), so reject
+	-- anything non-finite before it reaches the plot.
+	if not temp or temp ~= temp or temp == math.huge or temp == -math.huge then
 		return
 	end
 
