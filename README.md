@@ -78,6 +78,20 @@ sudo dnf install comchan
 > The COPR package now ships the pre-built binary from GitHub releases, so even
 > the `ratty` feature is enabled now
 
+### OpenSUSE Tumbleweed (OBS)
+
+[![build result](https://build.opensuse.org/projects/home:vaishnavs/packages/comchan/badge.svg?type=default)](https://build.opensuse.org/package/show/home:vaishnavs/comchan)
+
+To install ComChan run :
+
+```bash
+# If you have not installed any of my packaged tools before run this or else start from refresh
+sudo zypper addrepo https://download.opensuse.org/repositories/home:/OBS_USER/openSUSE_Tumbleweed/home:vaishnavs.repo
+
+sudo zypper refresh
+sudo zypper install comchan
+```
+
 ### The Binary
 
 ```bash
