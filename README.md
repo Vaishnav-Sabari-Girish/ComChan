@@ -47,6 +47,7 @@ comchan --version
 ### From AUR
 
 [![AUR package](https://repology.org/badge/version-for-repo/aur/comchan.svg)](https://repology.org/project/comchan/versions)
+[![VAUR package](https://repology.org/badge/version-for-repo/vaur/comchan.svg)](https://repology.org/project/comchan/versions)
 
 For Arch Linux users, ComChan is available in the AUR (thanks to
 [orhun](https://github.com/orhun)!):
