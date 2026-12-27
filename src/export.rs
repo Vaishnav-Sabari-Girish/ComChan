@@ -1,5 +1,7 @@
-use crate::config::ChartType;
+use crate::config::{ChartType, ExportFormat};
 use crate::serial::get_timestamp;
+use image::{ImageFormat, RgbImage, codecs::jpeg::JpegEncoder};
+use plotters::coord::Shift;
 use plotters::prelude::*;
 use std::collections::HashMap;
 use std::error::Error;
@@ -13,15 +15,93 @@ use std::path::Path;
 const DARK_BG: RGBColor = RGBColor(30, 30, 30);
 const DARK_GRID: RGBColor = RGBColor(80, 80, 80);
 const HIST_BINS: usize = 24;
+const EXPORT_SIZE: (u32, u32) = (1200, 720);
+const JPEG_QUALITY: u8 = 95;
 
-pub fn export_to_svg(
+pub fn export_plot(
     data: &HashMap<String, Vec<(f64, f64)>>,
-    filename: &str,
+    basename: &str,
+    formats: &[ExportFormat],
     sensor_order: &[String],
     plot_title: &str,
     is_dark_mode: bool,
     chart_type: ChartType,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    // Raster formats share one rendering, created on first use
+    let mut raster: Option<RgbImage> = None;
+    let mut written = Vec::new();
+
+    for &format in formats {
+        let filename = format!("{}.{}", basename, format.extension());
+
+        if format == ExportFormat::Svg {
+            let root = SVGBackend::new(&filename, EXPORT_SIZE).into_drawing_area();
+            draw_chart(
+                &root,
+                data,
+                sensor_order,
+                plot_title,
+                is_dark_mode,
+                chart_type.clone(),
+            )?;
+        } else {
+            let image = match raster.take() {
+                Some(image) => image,
+                None => {
+                    let mut image = RgbImage::new(EXPORT_SIZE.0, EXPORT_SIZE.1);
+                    {
+                        let root =
+                            BitMapBackend::with_buffer(&mut image, EXPORT_SIZE).into_drawing_area();
+                        draw_chart(
+                            &root,
+                            data,
+                            sensor_order,
+                            plot_title,
+                            is_dark_mode,
+                            chart_type.clone(),
+                        )?;
+                    }
+                    image
+                }
+            };
+            save_raster(&image, &filename, format)?;
+            raster = Some(image);
+        }
+        written.push(filename);
+    }
+    Ok(written)
+}
+
+fn save_raster(
+    image: &RgbImage,
+    filename: &str,
+    format: ExportFormat,
 ) -> Result<(), Box<dyn Error>> {
+    match format {
+        ExportFormat::Png => image.save_with_format(filename, ImageFormat::Png)?,
+        ExportFormat::Webp => image.save_with_format(filename, ImageFormat::WebP)?,
+        ExportFormat::Jpeg => {
+            let mut writer = BufWriter::new(File::create(filename)?);
+            let _image_encode =
+                image.write_with_encoder(JpegEncoder::new_with_quality(&mut writer, JPEG_QUALITY));
+            writer.flush()?;
+        }
+        ExportFormat::Svg => return Err("SVG is not a raster format".into()),
+    }
+    Ok(())
+}
+
+fn draw_chart<DB: DrawingBackend>(
+    root: &DrawingArea<DB, Shift>,
+    data: &HashMap<String, Vec<(f64, f64)>>,
+    sensor_order: &[String],
+    plot_title: &str,
+    is_dark_mode: bool,
+    chart_type: ChartType,
+) -> Result<(), Box<dyn Error>>
+where
+    DB::ErrorType: 'static,
+{
     if data.is_empty() {
         return Err("No data to export".into());
     }
@@ -41,8 +121,6 @@ pub fn export_to_svg(
     if plot_data.is_empty() || plot_data.values().all(|s| s.is_empty()) {
         return Err("No data to export".into());
     }
-
-    let root = SVGBackend::new(filename, (1280, 720)).into_drawing_area();
 
     // 1. Set Background Color
     if is_dark_mode {
@@ -130,7 +208,7 @@ pub fn export_to_svg(
 
     let caption = format!("{} [{}]", plot_title, chart_type);
 
-    let mut chart = ChartBuilder::on(&root)
+    let mut chart = ChartBuilder::on(root)
         .caption(caption, ("sans-serif", 40).into_font().color(text_color))
         .margin(20)
         .x_label_area_size(40)

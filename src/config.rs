@@ -113,6 +113,88 @@ impl std::fmt::Display for ChartType {
     }
 }
 
+// Export Formats
+// Image format written to when the chart is exported
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ExportFormat {
+    Svg,
+    Png,
+    Jpeg,
+    Webp,
+}
+
+impl ExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportFormat::Svg => "svg",
+            ExportFormat::Png => "png",
+            ExportFormat::Jpeg => "jpeg",
+            ExportFormat::Webp => "webp",
+        }
+    }
+}
+
+impl FromStr for ExportFormat {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<ExportFormat, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "svg" => Ok(ExportFormat::Svg),
+            "png" => Ok(ExportFormat::Png),
+            "jpeg" => Ok(ExportFormat::Jpeg),
+            "webp" => Ok(ExportFormat::Webp),
+            _ => Err(format!(
+                "Invalid export format '{}'. Must be one of 'svg', 'png', 'jpeg' or 'webp'",
+                s.trim()
+            )),
+        }
+    }
+}
+
+/// One or more export formats, separated by comma (png,svg)
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExportFormats(pub Vec<ExportFormat>);
+
+impl Default for ExportFormats {
+    fn default() -> Self {
+        ExportFormats(vec![ExportFormat::Svg])
+    }
+}
+
+impl FromStr for ExportFormats {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let mut formats = Vec::new();
+        for part in s.split(',') {
+            let format = part.parse()?;
+            if !formats.contains(&format) {
+                formats.push(format);
+            }
+        }
+        Ok(ExportFormats(formats))
+    }
+}
+
+impl<'de> Deserialize<'de> for ExportFormats {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        ExportFormats::from_str(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+impl Serialize for ExportFormats {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let names: Vec<&str> = self.0.iter().map(|f| f.extension()).collect();
+        serializer.serialize_str(&names.join(","))
+    }
+}
+
 // Teach Serde how to read it from config.toml
 impl<'de> Deserialize<'de> for BrailleModel {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -167,6 +249,7 @@ pub struct Config {
     pub braille: Option<BrailleModel>,
     pub ble: Option<bool>,
     pub chart: Option<ChartType>,
+    pub export_format: Option<ExportFormats>,
 }
 
 impl Default for Config {
@@ -197,6 +280,7 @@ impl Default for Config {
             braille: Some(BrailleModel::Cube),
             ble: Some(false),
             chart: Some(ChartType::default()),
+            export_format: Some(ExportFormats::default()),
         }
     }
 }
@@ -278,9 +362,16 @@ pub struct Args {
 
     #[arg(
         long = "plot-title",
-        help = "Set the plot title for the exported SVG file"
+        help = "Set the plot title for the exported image"
     )]
     pub plot_title: Option<String>,
+
+    #[arg(
+        long = "export-format",
+        value_name = "FORMATS",
+        help = "Plot export format(s): svg (default), png, jpeg, webp. Comma separated for multiple"
+    )]
+    pub export_format: Option<ExportFormats>,
 
     #[arg(long = "simulate", action = clap::ArgAction::SetTrue, help = "Simulate Serial Data with no need for hardware (Use for testing ComChan)")]
     pub simulate: bool,
@@ -379,6 +470,7 @@ pub struct MergedConfig {
     pub chip: Option<String>,
     pub ble: bool,
     pub chart: ChartType,
+    pub export_format: Vec<ExportFormat>,
     pub script: Option<String>,
 }
 
@@ -508,6 +600,7 @@ pub fn generate_default_config(path: Option<PathBuf>) -> Result<(), Box<dyn std:
 # Set port = "auto" to auto-detect the first USB serial port.
 # Parity:       "none" | "odd" | "even"
 # Flow control: "none" | "software" | "hardware"
+# Export format: "svg" | "png" | "jpeg" | "webp", or a list like "png,svg"
 
 {toml_content}
 "#
@@ -577,6 +670,11 @@ pub fn merge_config_and_args(config: Config, args: Args) -> MergedConfig {
         chip: args.chip,
         ble: args.ble || config.ble.unwrap_or(false),
         chart: args.chart.or(config.chart).unwrap_or(ChartType::Line),
+        export_format: args
+            .export_format
+            .or(config.export_format)
+            .unwrap_or_default()
+            .0,
         script: args.script,
     }
 }

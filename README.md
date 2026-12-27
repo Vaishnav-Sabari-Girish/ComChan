@@ -366,7 +366,12 @@ files.
 * **Continuous CSV Streaming** - Stream parsed numeric data to CSV on-the-fly.
 * **Hex Dump View** - Inspect raw binary payloads with `--hex` or
 `--hex-pretty`.
-* **Export Plot to SVG** - Save visualizations as high-quality SVGs.
+* **Export Plot to image** - Save visualizations as high-quality images (SVG,
+  PNG, JPEG and WEBP).
+* **Configurable Export format** - Change the export format in the config file.
+  You can also choose with `--export-format`. Config file supports lists such as
+  "png,svg" which produces the same export in multiple file formats
+  simultaneously.
 * **Hardware Simulation** - Generate mock sensor data for testing without
 hardware.
 * **Rhai / Lua Scripting** - Parse custom protocols, transform and plot values
