@@ -669,18 +669,19 @@ pub fn run_plotter_mode(
                 KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     let timestamp = get_timestamp().replace(":", "-");
 
-                    let filename = format!("comchan_plot_{}.svg", timestamp);
+                    let basename = format!("comchan_plot_{}", timestamp);
 
-                    match crate::export::export_to_svg(
+                    match crate::export::export_plot(
                         &state.export_data,
-                        &filename,
+                        &basename,
+                        &config.export_format,
                         &state.sensor_order,
                         &config.plot_title,
                         config.dark_mode,
                         config.chart.clone(),
                     ) {
-                        Ok(_) => {
-                            state.last_error = Some(format!("✅ Exported to {}", filename));
+                        Ok(files) => {
+                            state.last_error = Some(format!("✅ Exported to {}", files.join(", ")));
                         }
                         Err(e) => {
                             state.last_error = Some(format!("❌ Export failed: {}", e));
@@ -1411,7 +1412,7 @@ pub fn run_plotter_mode(
                     Line::from(" [Tab]        : Toggle views"),
                     Line::from(" [Space]      : Pause / Resume data flow"),
                     Line::from(" [c]          : Clear all plotter data"),
-                    Line::from(" [Ctrl+S]     : Export 2D Chart to SVG"),
+                    Line::from(" [Ctrl+S]     : Export 2D Chart to image"),
                     Line::from(" [Ctrl+P]     : Switch back to standard CLI Monitor"),
                     Line::from(" [q] or [Esc] : Quit Plotter"),
                     Line::from(" [Ctrl+C]     : Force Quit"),
