@@ -34,7 +34,9 @@ choices = [
   "default",
   "ratty",
   "ble",
-  "ratty,ble"
+  "rhai",
+  "lua"
+  "ratty,ble,rhai,lua"
 ]
 default = "default"
 
@@ -51,7 +53,9 @@ choices = [
   "default",
   "ratty",
   "ble",
-  "ratty,ble"
+  "rhai",
+  "lua"
+  "ratty,ble,rhai,lua"
 ]
 default = "default"
 
