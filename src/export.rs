@@ -82,8 +82,7 @@ fn save_raster(
         ExportFormat::Webp => image.save_with_format(filename, ImageFormat::WebP)?,
         ExportFormat::Jpeg => {
             let mut writer = BufWriter::new(File::create(filename)?);
-            let _image_encode =
-                image.write_with_encoder(JpegEncoder::new_with_quality(&mut writer, JPEG_QUALITY));
+            image.write_with_encoder(JpegEncoder::new_with_quality(&mut writer, JPEG_QUALITY))?;
             writer.flush()?;
         }
         ExportFormat::Svg => return Err("SVG is not a raster format".into()),
