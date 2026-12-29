@@ -691,6 +691,9 @@ pub fn run_plotter_mode(
                     state.global_y_min = f64::INFINITY;
                     state.global_y_max = f64::NEG_INFINITY;
                     state.total_samples = 0;
+                    state.display_pitch = 0.0;
+                    state.display_roll = 0.0;
+                    state.display_yaw = 0.0;
                     if state.paused {
                         state.frozen = Some(state.snapshot());
                     }
@@ -976,7 +979,11 @@ pub fn run_plotter_mode(
 
         // Speed multiplier. Higher = faster snapping, Lower = smoother but floaty
         let lerp_speed = 15.0;
-        let amount = (lerp_speed * dt).clamp(0.0, 1.0);
+        let amount = if state.paused {
+            0.0
+        } else {
+            (lerp_speed * dt).clamp(0.0, 1.0)
+        };
 
         // Calculate shortest path for Euler angles to prevent backwards spinning on 360 wrap-around
         let pitch_diff = (target_pitch - state.display_pitch + 180.0).rem_euclid(360.0) - 180.0;
