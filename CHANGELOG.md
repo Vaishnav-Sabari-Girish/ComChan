@@ -1,4 +1,53 @@
 
+## v0.17.0 - 2026-12-29
+
+
+
+
+
+
+
+### :rocket: New features
+
+- **(export)** Export to png/jpeg/webp
+
+- **(lua)** Add lua scripting support
+
+
+
+
+
+
+### :bug: Bug fixes
+
+- **(3d_mutation)** Fix 3D mutation when pausing
+
+- **(view)** Pause only the view and not the background file logging
+
+- **(result)** Fix result discarding of `write_with_encoder`
+
+- **(scripting)** Reject non-finite telemetry values, keep truncated errors distinct
+
+- **(scripting)** Bound Lua script output and harden telemetry example
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 ## v0.16.0 - 2026-12-08
 
 
@@ -19,6 +68,8 @@
 
 
 ### :bug: Bug fixes
+
+- **(trigger)** Trigger Build
 
 - **(export,tui)** Recover CSV headers on resume and fix strip_ansi
 
