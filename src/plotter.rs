@@ -109,6 +109,13 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
+struct FrozenView {
+    sensors: HashMap<String, SensorData>,
+    sensor_order: Vec<String>,
+    global_y_min: f64,
+    global_y_max: f64,
+}
+
 // ── Plotter state ─────────────────────────────────────────────────────────────
 struct PlotterState {
     sensors: HashMap<String, SensorData>,
@@ -118,6 +125,7 @@ struct PlotterState {
     global_y_min: f64,
     global_y_max: f64,
     paused: bool,
+    frozen: Option<FrozenView>,
     /// Total samples received (never paused)
     total_samples: u64,
     samples_this_second: u32,
@@ -218,6 +226,7 @@ impl PlotterState {
             global_y_min: f64::INFINITY,
             global_y_max: f64::NEG_INFINITY,
             paused: false,
+            frozen: None,
             total_samples: 0,
             samples_this_second: 0,
             sample_rate: 0,
@@ -246,6 +255,29 @@ impl PlotterState {
             script: None,
             pending_logs: Vec::new(),
             pending_writes: Vec::new(),
+        }
+    }
+
+    fn snapshot(&self) -> FrozenView {
+        FrozenView {
+            sensors: self.sensors.clone(),
+            sensor_order: self.sensor_order.clone(),
+            global_y_min: self.global_y_min,
+            global_y_max: self.global_y_max,
+        }
+    }
+
+    fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        self.frozen = self.paused.then(|| self.snapshot());
+    }
+
+    fn swap_frozen(&mut self) {
+        if let Some(view) = self.frozen.as_mut() {
+            std::mem::swap(&mut self.sensors, &mut view.sensors);
+            std::mem::swap(&mut self.sensor_order, &mut view.sensor_order);
+            std::mem::swap(&mut self.global_y_min, &mut view.global_y_min);
+            std::mem::swap(&mut self.global_y_max, &mut view.global_y_max);
         }
     }
 
@@ -278,10 +310,6 @@ impl PlotterState {
 
         if self.lines_discarded < DISCARD_FIRST_LINES {
             self.lines_discarded += 1;
-            return;
-        }
-
-        if self.paused {
             return;
         }
 
@@ -636,7 +664,7 @@ pub fn run_plotter_mode(
                 }
                 // Space: pause / resume
                 KeyCode::Char(' ') => {
-                    state.paused = !state.paused;
+                    state.toggle_pause();
                 }
 
                 // Tab changing
@@ -663,6 +691,9 @@ pub fn run_plotter_mode(
                     state.global_y_min = f64::INFINITY;
                     state.global_y_max = f64::NEG_INFINITY;
                     state.total_samples = 0;
+                    if state.paused {
+                        state.frozen = Some(state.snapshot());
+                    }
                 }
 
                 // "CTRL+S" to export data
@@ -925,6 +956,15 @@ pub fn run_plotter_mode(
             needs_draw = true;
         }
 
+        if !needs_draw && last_draw.elapsed() < MIN_DRAW_INTERVAL {
+            continue;
+        }
+
+        needs_draw = false;
+        last_draw = Instant::now();
+
+        state.swap_frozen();
+
         // ---Smooth Interpolation (Lerp) ----------
         let now = Instant::now();
         let dt = now.duration_since(state.last_frame_time).as_secs_f64();
@@ -1075,13 +1115,6 @@ pub fn run_plotter_mode(
             format!("{:.2}", (y_bounds[0] + y_bounds[1]) / 2.0),
             format!("{:.2}", y_bounds[1]),
         ];
-
-        if !needs_draw && last_draw.elapsed() < MIN_DRAW_INTERVAL {
-            continue;
-        }
-
-        needs_draw = false;
-        last_draw = Instant::now();
 
         terminal.draw(|f| {
             let outer = Layout::default()
@@ -1440,6 +1473,8 @@ pub fn run_plotter_mode(
                 f.render_widget(help_block, area);
             }
         })?;
+
+        state.swap_frozen();
     }
 
     // ── Cleanup ───────────────────────────────────────────────────────────────
