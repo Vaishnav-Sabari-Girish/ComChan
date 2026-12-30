@@ -1,4 +1,4 @@
-use crate::config::{ChartType, ExportFormat};
+use crate::config::{ChartType, ExportFormat, ExportMode};
 use crate::serial::get_timestamp;
 use image::{ImageFormat, RgbImage, codecs::jpeg::JpegEncoder};
 use plotters::coord::Shift;
@@ -70,6 +70,75 @@ pub fn export_plot(
         written.push(filename);
     }
     Ok(written)
+}
+
+/// Export according to mode. solo is the sensor the chart is limited to, if any.
+#[allow(clippy::too_many_arguments)]
+pub fn export_plot_with_mode(
+    mode: ExportMode,
+    solo: Option<&str>,
+    data: &HashMap<String, Vec<(f64, f64)>>,
+    basename: &str,
+    formats: &[ExportFormat],
+    sensor_order: &[String],
+    plot_title: &str,
+    is_dark_mode: bool,
+    chart_type: ChartType,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    // One image holding a single stream. The full sensor_order is passed on
+    // so that the stream keeps the color it has in the combined image
+    let export_one = |index: usize, name: &str| {
+        let series = data.get(name).ok_or("No data to export")?;
+        let only = HashMap::from([(name.to_string(), series.clone())]);
+        // Sensor names come from the device, so keep them safe for a filename
+        let safe_name: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .take(64)
+            .collect();
+
+        export_plot(
+            &only,
+            &format!("{basename}_{}_{safe_name}", index + 1),
+            formats,
+            sensor_order,
+            &format!("{plot_title} - {name}"),
+            is_dark_mode,
+            chart_type.clone(),
+        )
+    };
+
+    match (mode, solo) {
+        (ExportMode::Separate, _) => {
+            let mut written = Vec::new();
+            for (index, name) in sensor_order.iter().enumerate() {
+                if data.get(name).is_some_and(|series| !series.is_empty()) {
+                    written.extend(export_one(index, name)?);
+                }
+            }
+            if written.is_empty() {
+                return Err("No data to export".into());
+            }
+            Ok(written)
+        }
+        (ExportMode::Current, Some(name)) => {
+            let index = sensor_order
+                .iter()
+                .position(|n| n == name)
+                .ok_or("No data to export")?;
+            export_one(index, name)
+        }
+        // `All`, or `Current` while every stream is on screen
+        _ => export_plot(
+            data,
+            basename,
+            formats,
+            sensor_order,
+            plot_title,
+            is_dark_mode,
+            chart_type,
+        ),
+    }
 }
 
 fn save_raster(
