@@ -93,7 +93,7 @@ pub fn export_plot_with_mode(
         // Sensor names come from the device, so keep them safe for a filename
         let safe_name: String = name
             .chars()
-            .map(|c| if c.is_alphanumeric() { c } else { '_' })
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .take(64)
             .collect();
 

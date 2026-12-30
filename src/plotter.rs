@@ -691,7 +691,7 @@ pub fn run_plotter_mode(
         if event::poll(Duration::from_millis(5))?
             && let event::Event::Key(key) = event::read()?
             // Windows also reports releases, which would undo every toggle
-            && key.kind != KeyEventKind::Release
+            && key.kind == KeyEventKind::Press
         {
             needs_draw = true;
             if state.show_help {
