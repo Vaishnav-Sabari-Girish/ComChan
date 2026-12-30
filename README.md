@@ -372,6 +372,11 @@ files.
   You can also choose with `--export-format`. Config file supports lists such as
   "png,svg" which produces the same export in multiple file formats
   simultaneously.
+* **Single Sensor View** - In the plotter, press `Alt+1` to `Alt+9` to show only
+  that sensor (press it again, or `Alt+0`, to show all), or `s` to cycle.
+* **Export Modes** - `Ctrl+S` asks whether to export all streams, the current
+  view or each stream as a separate image. Skip the popup with
+  `--export-mode all|current|separate` or `export_mode` in the config file.
 * **Hardware Simulation** - Generate mock sensor data for testing without
 hardware.
 * **Rhai / Lua Scripting** - Parse custom protocols, transform and plot values

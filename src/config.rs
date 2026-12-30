@@ -77,6 +77,21 @@ impl FromStr for ChartType {
     }
 }
 
+/// What CTRL+S Exports from the plotter
+#[derive(Clone, Copy, Debug, Default, PartialEq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportMode {
+    /// Show a popup and pick each time
+    #[default]
+    Ask,
+    /// Every stream in one image
+    All,
+    /// Only what the chart is showing
+    Current,
+    /// One image per stream
+    Separate,
+}
+
 impl<'de> Deserialize<'de> for ChartType {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -250,6 +265,7 @@ pub struct Config {
     pub ble: Option<bool>,
     pub chart: Option<ChartType>,
     pub export_format: Option<ExportFormats>,
+    pub export_mode: Option<ExportMode>,
 }
 
 impl Default for Config {
@@ -281,6 +297,7 @@ impl Default for Config {
             ble: Some(false),
             chart: Some(ChartType::default()),
             export_format: Some(ExportFormats::default()),
+            export_mode: Some(ExportMode::default()),
         }
     }
 }
@@ -372,6 +389,13 @@ pub struct Args {
         help = "Plot export format(s): svg (default), png, jpeg, webp. Comma separated for multiple"
     )]
     pub export_format: Option<ExportFormats>,
+
+    #[arg(
+        long = "export-mode",
+        value_enum,
+        help = "Plot export contents: ask (default), all, current, separate"
+    )]
+    pub export_mode: Option<ExportMode>,
 
     #[arg(long = "simulate", action = clap::ArgAction::SetTrue, help = "Simulate Serial Data with no need for hardware (Use for testing ComChan)")]
     pub simulate: bool,
@@ -471,6 +495,7 @@ pub struct MergedConfig {
     pub ble: bool,
     pub chart: ChartType,
     pub export_format: Vec<ExportFormat>,
+    pub export_mode: ExportMode,
     pub script: Option<String>,
 }
 
@@ -601,6 +626,7 @@ pub fn generate_default_config(path: Option<PathBuf>) -> Result<(), Box<dyn std:
 # Parity:       "none" | "odd" | "even"
 # Flow control: "none" | "software" | "hardware"
 # Export format: "svg" | "png" | "jpeg" | "webp", or a list like "png,svg"
+# Export Mode: "ask" | "all" | "current" | "separate"
 
 {toml_content}
 "#
@@ -675,6 +701,7 @@ pub fn merge_config_and_args(config: Config, args: Args) -> MergedConfig {
             .or(config.export_format)
             .unwrap_or_default()
             .0,
+        export_mode: args.export_mode.or(config.export_mode).unwrap_or_default(),
         script: args.script,
     }
 }

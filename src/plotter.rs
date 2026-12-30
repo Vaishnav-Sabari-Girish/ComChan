@@ -1,11 +1,11 @@
-use crate::config::{ChartType, MergedConfig};
+use crate::config::{ChartType, ExportMode, MergedConfig};
 use crate::parser::{SensorData, get_color_for_index, parse_sensor_data};
 use crate::rtt_reader::RttDefmtReader;
 use crate::serial::{
     get_timestamp, parse_data_bits, parse_flow_control, parse_parity, parse_stop_bits,
 };
 use crossterm::{
-    event::{self, KeyCode, KeyModifiers},
+    event::{self, KeyCode, KeyEventKind, KeyModifiers},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -88,25 +88,17 @@ fn open_serial_port(
         .open()
 }
 
-/// Helper to create a centered rectangle for modals
-fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    let popup_layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(r);
+/// Centered area for a modal, tall enough for `lines` rows plus the border
+fn popup_area(width: u16, lines: usize, r: Rect) -> Rect {
+    let width = width.min(r.width);
+    let height = (lines as u16 + 2).min(r.height);
 
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(popup_layout[1])[1]
+    Rect {
+        x: r.x + (r.width - width) / 2,
+        y: r.y + (r.height - height) / 2,
+        width,
+        height,
+    }
 }
 
 struct FrozenView {
@@ -156,6 +148,9 @@ struct PlotterState {
     ratty_engines: Option<RattyGraphic<'static>>,
 
     show_help: bool,
+    /// Sensor shown on its own in the chart; `None` shows all of them
+    solo: Option<String>,
+    show_export_prompt: bool,
     sensor_scroll: usize,
     script: Option<ScriptHost>,
     /// Messages from `comchan::log`, shown in the status bar and written to --log.
@@ -251,6 +246,8 @@ impl PlotterState {
             ratty_engines,
 
             show_help: false,
+            solo: None,
+            show_export_prompt: false,
             sensor_scroll: 0,
             script: None,
             pending_logs: Vec::new(),
@@ -279,6 +276,75 @@ impl PlotterState {
             std::mem::swap(&mut self.global_y_min, &mut view.global_y_min);
             std::mem::swap(&mut self.global_y_max, &mut view.global_y_max);
         }
+    }
+
+    fn is_visible(&self, name: &str) -> bool {
+        self.solo.as_deref().is_none_or(|solo| solo == name)
+    }
+
+    /// Sensors drawn in the chart, in insertion order
+    fn visible_sensors(&self) -> impl Iterator<Item = &SensorData> {
+        self.sensor_order
+            .iter()
+            .filter(|name| self.is_visible(name))
+            .filter_map(|name| self.sensors.get(name))
+    }
+
+    /// The sensor list on screen, which is the snapshot while paused
+    fn shown_order(&self) -> &[String] {
+        self.frozen
+            .as_ref()
+            .map_or(&self.sensor_order, |view| &view.sensor_order)
+    }
+
+    /// Show only the sensor at `index`, or all of them if it is already solo
+    fn toggle_solo(&mut self, index: usize) {
+        if let Some(name) = self.shown_order().get(index).cloned() {
+            self.solo = (self.solo.as_ref() != Some(&name)).then_some(name);
+        }
+    }
+
+    /// Step through: all, first sensor, second sensor, ..., all
+    fn cycle_solo(&mut self) {
+        let order = self.shown_order();
+        let next = match &self.solo {
+            None => 0,
+            Some(solo) => order
+                .iter()
+                .position(|name| name == solo)
+                .map_or(0, |i| i + 1),
+        };
+        self.solo = order.get(next).cloned();
+    }
+
+    /// Smallest and largest value among the visible sensors
+    fn value_range(&self) -> (f64, f64) {
+        match self.solo.as_ref().and_then(|name| self.sensors.get(name)) {
+            Some(sensor) => (sensor.min_value, sensor.max_value),
+            None => (self.global_y_min, self.global_y_max),
+        }
+    }
+
+    fn export(&mut self, mode: ExportMode, config: &MergedConfig) {
+        let timestamp = get_timestamp().replace(":", "-");
+        let basename = format!("comchan_plot_{}", timestamp);
+
+        self.last_error = Some(
+            match crate::export::export_plot_with_mode(
+                mode,
+                self.solo.as_deref(),
+                &self.export_data,
+                &basename,
+                &config.export_format,
+                &self.sensor_order,
+                &config.plot_title,
+                config.dark_mode,
+                config.chart.clone(),
+            ) {
+                Ok(files) => format!("✅ Exported to {}", files.join(", ")),
+                Err(e) => format!("❌ Export failed: {}", e),
+            },
+        );
     }
 
     fn get_or_create_sensor(&mut self, name: &str) -> &mut SensorData {
@@ -372,7 +438,7 @@ impl PlotterState {
         let mut min_x = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
 
-        for sensor in self.sensors.values() {
+        for sensor in self.visible_sensors() {
             if let (Some(first), Some(last)) = (sensor.data.first(), sensor.data.last()) {
                 if first.0 < min_x {
                     min_x = first.0;
@@ -391,12 +457,13 @@ impl PlotterState {
     }
 
     fn y_bounds(&self) -> [f64; 2] {
-        if self.global_y_min.is_finite() && self.global_y_max.is_finite() {
-            if self.global_y_min == self.global_y_max {
-                [self.global_y_min - 1.0, self.global_y_max + 1.0]
+        let (min, max) = self.value_range();
+        if min.is_finite() && max.is_finite() {
+            if min == max {
+                [min - 1.0, max + 1.0]
             } else {
-                let padding = (self.global_y_max - self.global_y_min) * 0.1;
-                [self.global_y_min - padding, self.global_y_max + padding]
+                let padding = (max - min) * 0.1;
+                [min - padding, max + padding]
             }
         } else {
             [-1.0, 1.0]
@@ -414,11 +481,12 @@ impl PlotterState {
     }
 
     fn histogram_datasets(&self) -> Vec<HistSeries> {
-        let (ymin, ymax) = if self.global_y_min.is_finite() && self.global_y_max.is_finite() {
-            if (self.global_y_max - self.global_y_min).abs() < f64::EPSILON {
-                (self.global_y_min - 1.0, self.global_y_max + 1.0)
+        let (min, max) = self.value_range();
+        let (ymin, ymax) = if min.is_finite() && max.is_finite() {
+            if (max - min).abs() < f64::EPSILON {
+                (min - 1.0, max + 1.0)
             } else {
-                (self.global_y_min, self.global_y_max)
+                (min, max)
             }
         } else {
             (-1.0, 1.0)
@@ -427,10 +495,8 @@ impl PlotterState {
         let range = (ymax - ymin).max(f64::EPSILON);
         let bin_width = range / HIST_BINS as f64;
 
-        self.sensor_order
-            .iter()
-            .filter_map(|name| {
-                let sensor = self.sensors.get(name)?;
+        self.visible_sensors()
+            .filter_map(|sensor| {
                 if !sensor.has_data() {
                     return None;
                 }
@@ -572,7 +638,7 @@ pub fn run_plotter_mode(
         None
     };
 
-    let mut state = PlotterState::new(config.export_limit, csv_streamer, config.obj_file);
+    let mut state = PlotterState::new(config.export_limit, csv_streamer, config.obj_file.clone());
     if let Some((host, actions)) = script_loaded {
         state.script = Some(host);
         let mut start_plots = Vec::new();
@@ -624,6 +690,8 @@ pub fn run_plotter_mode(
         // ── Input handling ────────────────────────────────────────────────────
         if event::poll(Duration::from_millis(5))?
             && let event::Event::Key(key) = event::read()?
+            // Windows also reports releases, which would undo every toggle
+            && key.kind != KeyEventKind::Release
         {
             needs_draw = true;
             if state.show_help {
@@ -631,7 +699,32 @@ pub fn run_plotter_mode(
                 continue;
             }
 
+            if state.show_export_prompt {
+                let mode = match key.code {
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
+                    KeyCode::Char('1' | 'a') => Some(ExportMode::All),
+                    KeyCode::Char('2' | 'c') => Some(ExportMode::Current),
+                    KeyCode::Char('3' | 's') => Some(ExportMode::Separate),
+                    KeyCode::Char('q') | KeyCode::Esc => None,
+                    _ => continue,
+                };
+                state.show_export_prompt = false;
+                if let Some(mode) = mode {
+                    state.export(mode, &config);
+                }
+                continue;
+            }
+
             match key.code {
+                // Solo a sensor. These come first so Alt+1/2 do not switch tabs
+                KeyCode::Char(c @ '0'..='9') if key.modifiers.contains(KeyModifiers::ALT) => {
+                    match c.to_digit(10).and_then(|n| n.checked_sub(1)) {
+                        Some(index) => state.toggle_solo(index as usize),
+                        None => state.solo = None,
+                    }
+                }
+                KeyCode::Char('s') if key.modifiers.is_empty() => state.cycle_solo(),
+
                 KeyCode::Char('?') => state.show_help = true,
                 KeyCode::Char('q') | KeyCode::Esc => break,
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
@@ -687,6 +780,7 @@ pub fn run_plotter_mode(
                     state.sensors.clear();
                     state.sensor_order.clear();
                     state.export_data.clear();
+                    state.solo = None;
                     state.x = 0.0;
                     state.global_y_min = f64::INFINITY;
                     state.global_y_max = f64::NEG_INFINITY;
@@ -701,25 +795,9 @@ pub fn run_plotter_mode(
 
                 // "CTRL+S" to export data
                 KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    let timestamp = get_timestamp().replace(":", "-");
-
-                    let basename = format!("comchan_plot_{}", timestamp);
-
-                    match crate::export::export_plot(
-                        &state.export_data,
-                        &basename,
-                        &config.export_format,
-                        &state.sensor_order,
-                        &config.plot_title,
-                        config.dark_mode,
-                        config.chart.clone(),
-                    ) {
-                        Ok(files) => {
-                            state.last_error = Some(format!("✅ Exported to {}", files.join(", ")));
-                        }
-                        Err(e) => {
-                            state.last_error = Some(format!("❌ Export failed: {}", e));
-                        }
+                    match config.export_mode {
+                        ExportMode::Ask => state.show_export_prompt = true,
+                        mode => state.export(mode, &config),
                     }
                 }
 
@@ -1020,7 +1098,7 @@ pub fn run_plotter_mode(
         let port_name_disp = port_name.clone();
 
         // Build sidebar rows before the draw closure
-        let sidebar_rows: Vec<(String, Color, f64, f64, f64)> = state
+        let sidebar_rows: Vec<(String, Color, f64, f64, f64, bool)> = state
             .sensor_order
             .iter()
             .filter_map(|name| {
@@ -1031,6 +1109,7 @@ pub fn run_plotter_mode(
                         s.current_value,
                         s.min_value,
                         s.max_value,
+                        state.is_visible(name),
                     )
                 })
             })
@@ -1083,6 +1162,7 @@ pub fn run_plotter_mode(
             state
                 .sensor_order
                 .iter()
+                .filter(|name| state.solo.as_ref().is_none_or(|solo| solo == *name))
                 .filter_map(|name| state.sensors.get(name))
                 .filter(|s| s.has_data())
                 .map(|sensor| {
@@ -1123,6 +1203,12 @@ pub fn run_plotter_mode(
             format!("{:.2}", y_bounds[1]),
         ];
 
+        let solo_label = state
+            .solo
+            .as_ref()
+            .map(|name| format!("  [only {name}]"))
+            .unwrap_or_default();
+
         terminal.draw(|f| {
             let outer = Layout::default()
                 .direction(Direction::Vertical)
@@ -1137,8 +1223,13 @@ pub fn run_plotter_mode(
             match state.active_tab {
                 ActiveTab::Chart2D => {
                     let chart_title = format!(
-                        " 󰕾 ComChan Plotter  [{}]  {}  {}  {} sensors{}",
-                        config.chart, port_name_disp, baud, sensor_count, pause_indicator
+                        " 󰕾 ComChan Plotter  [{}]  {}  {}  {} sensors{}{}",
+                        config.chart,
+                        port_name_disp,
+                        baud,
+                        sensor_count,
+                        solo_label,
+                        pause_indicator
                     );
 
                     let chart = Chart::new(datasets)
@@ -1354,10 +1445,16 @@ pub fn run_plotter_mode(
             } else {
                 // Each sensor gets 4 lines: name + cur/min/max + separator
                 let mut lines: Vec<Line> = Vec::new();
-                for (name, color, cur, min, max) in &sidebar_rows {
+                for (i, (name, color, cur, min, max, visible)) in sidebar_rows.iter().enumerate() {
+                    // The number is the Alt+<n> key, hidden sensors are greyed out
+                    let (marker, color) = if *visible {
+                        ("●", *color)
+                    } else {
+                        ("○", Color::DarkGray)
+                    };
                     lines.push(Line::from(vec![Span::styled(
-                        format!("● {}", name),
-                        Style::default().fg(*color).add_modifier(Modifier::BOLD),
+                        format!("{} {} {}", marker, i + 1, name),
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
                     )]));
                     lines.push(Line::from(vec![Span::styled(
                         format!("  now: {:.3}", cur),
@@ -1443,8 +1540,6 @@ pub fn run_plotter_mode(
 
             // ── Render Help Modal (Draw last so it stays on top) ──
             if state.show_help {
-                let area = centered_rect(50, 50, f.area());
-
                 let help_text = vec![
                     Line::from(""),
                     Line::from(" [?]          : Show / Hide this menu"),
@@ -1452,6 +1547,9 @@ pub fn run_plotter_mode(
                     Line::from(" [Tab]        : Toggle views"),
                     Line::from(" [Space]      : Pause / Resume data flow"),
                     Line::from(" [c]          : Clear all plotter data"),
+                    Line::from(" [Alt+1..9]   : Show only that sensor (again for all)"),
+                    Line::from(" [Alt+0]      : Show all sensors"),
+                    Line::from(" [s]          : Cycle through sensors"),
                     Line::from(" [Ctrl+S]     : Export 2D Chart to image"),
                     Line::from(" [Ctrl+P]     : Switch back to standard CLI Monitor"),
                     Line::from(" [q] or [Esc] : Quit Plotter"),
@@ -1464,6 +1562,8 @@ pub fn run_plotter_mode(
                     Line::from(" Press any key to close... ")
                         .style(Style::default().fg(Color::DarkGray)),
                 ];
+
+                let area = popup_area(64, help_text.len(), f.area());
 
                 // Clear background
                 f.render_widget(Clear, area);
@@ -1478,6 +1578,30 @@ pub fn run_plotter_mode(
                     .wrap(ratatui::widgets::Wrap { trim: false });
 
                 f.render_widget(help_block, area);
+            }
+
+            if state.show_export_prompt {
+                let current = state.solo.as_deref().unwrap_or("all streams shown");
+                let prompt_text = vec![
+                    Line::from(""),
+                    Line::from(" [1] / [a] : All streams in one image"),
+                    Line::from(format!(" [2] / [c] : Current view ({current})")),
+                    Line::from(" [3] / [s] : Each stream as a separate image"),
+                    Line::from(""),
+                    Line::from(" [Esc] to cancel").style(Style::default().fg(Color::DarkGray)),
+                ];
+                let area = popup_area(52, prompt_text.len(), f.area());
+
+                f.render_widget(Clear, area);
+                f.render_widget(
+                    Paragraph::new(prompt_text).block(
+                        Block::default()
+                            .title(" Export ")
+                            .borders(Borders::ALL)
+                            .border_style(Style::default().fg(Color::Cyan)),
+                    ),
+                    area,
+                );
             }
         })?;
 
