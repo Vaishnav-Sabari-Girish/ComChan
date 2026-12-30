@@ -386,6 +386,10 @@ hardware.
   flash new code and return to the session without having to run `comchan` from
   scratch.
 
+## Similar tools
+
+1. [`scope-rs`](https://github.com/matheuswhite/scope-rs)
+
 ## Stargazers over time (Graph)
 
 <!-- star-history:start -->
