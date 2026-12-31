@@ -111,6 +111,7 @@ fn graph_area(chart: Rect, first_x_label: &str, y_labels: &[String]) -> Rect {
     let left = y_labels
         .iter()
         .map(|label| label.len())
+        .chain([first_x_label.len().saturating_sub(1)])
         .max()
         .unwrap_or(0) as u16;
     let left = left.min(inner.width / 3) + 1; // plus the y axis
@@ -209,16 +210,14 @@ struct PlotterState {
     show_export_prompt: bool,
     sensor_scroll: usize,
     script: Option<ScriptHost>,
-    /// Messages from `comchan::log`, shown in the status bar and written to --log.
+    /// Messages from `comchan::log`, shown in the status bar.
     pending_logs: Vec<String>,
     pending_writes: Vec<String>,
 
     marks: Vec<Mark>,
     manual_marks: u32,
-    /// Script marks waiting for their sample number
-    pending_marks: Vec<String>,
-    /// Lines still to be written to --log
-    pending_mark_lines: Vec<String>,
+    /// `SCRIPT` and `MARK` lines still to be written to --log, in the order they happened
+    pending_log_lines: Vec<String>,
 }
 
 const DISCARD_FIRST_LINES: usize = 3;
@@ -317,8 +316,7 @@ impl PlotterState {
             pending_writes: Vec::new(),
             marks: Vec::new(),
             manual_marks: 0,
-            pending_marks: Vec::new(),
-            pending_mark_lines: Vec::new(),
+            pending_log_lines: Vec::new(),
         }
     }
 
@@ -338,7 +336,7 @@ impl PlotterState {
     }
 
     fn add_mark(&mut self, label: String, x: f64) {
-        self.pending_mark_lines
+        self.pending_log_lines
             .push(format!("MARK [{}]: {label} (sample {x})", get_timestamp()));
         self.last_error = Some(format!("📌 {label} at sample {x}"));
         self.marks.push(Mark { x, label });
@@ -352,14 +350,6 @@ impl PlotterState {
         self.manual_marks += 1;
         let x = self.frozen.as_ref().map_or(self.last_x(), |v| v.last_x);
         self.add_mark(format!("Mark {}", self.manual_marks), x);
-    }
-
-    /// Call before the current line's readings are ingested
-    fn place_script_marks(&mut self, has_readings: bool) {
-        let x = if has_readings { self.x } else { self.last_x() };
-        for label in std::mem::take(&mut self.pending_marks) {
-            self.add_mark(label, x);
-        }
     }
 
     fn toggle_pause(&mut self) {
@@ -461,12 +451,23 @@ impl PlotterState {
         actions: Vec<ScriptAction>,
         plots: &mut Vec<(String, f64)>,
     ) {
+        // Call before the readings are ingested, so marks get their sample number
+        let has_readings = !plots.is_empty()
+            || actions
+                .iter()
+                .any(|a| matches!(a, ScriptAction::Plot { .. }));
+        let x = if has_readings { self.x } else { self.last_x() };
+
         for action in actions {
             match action {
-                ScriptAction::Log(msg) => self.pending_logs.push(msg),
+                ScriptAction::Log(msg) => {
+                    self.pending_log_lines
+                        .push(format!("SCRIPT [{}]: {msg}", get_timestamp()));
+                    self.pending_logs.push(msg);
+                }
                 ScriptAction::Write(data) => self.pending_writes.push(data),
                 ScriptAction::Plot { name, value } => plots.push((name, value)),
-                ScriptAction::Mark(label) => self.pending_marks.push(clean_label(&label)),
+                ScriptAction::Mark(label) => self.add_mark(clean_label(&label), x),
             }
         }
     }
@@ -490,16 +491,15 @@ impl PlotterState {
             let actions = host.on_serial(&crate::monitor::strip_ansi(clean));
             self.handle_script_actions(actions, &mut readings);
         }
-        self.place_script_marks(!readings.is_empty());
         self.ingest_readings(readings, max_points);
         // Before the next line is logged, so the log stays in order
-        self.write_mark_lines(log_writer);
+        self.write_log_lines(log_writer);
     }
 
-    fn write_mark_lines(&mut self, log_writer: &mut Option<BufWriter<std::fs::File>>) {
-        for mark_line in std::mem::take(&mut self.pending_mark_lines) {
+    fn write_log_lines(&mut self, log_writer: &mut Option<BufWriter<std::fs::File>>) {
+        for log_line in std::mem::take(&mut self.pending_log_lines) {
             if let Some(writer) = log_writer {
-                let _ = writeln!(writer, "{mark_line}");
+                let _ = writeln!(writer, "{log_line}");
                 let _ = writer.flush();
             }
         }
@@ -760,9 +760,8 @@ pub fn run_plotter_mode(
         state.script = Some(host);
         let mut start_plots = Vec::new();
         state.handle_script_actions(actions, &mut start_plots);
-        state.place_script_marks(!start_plots.is_empty());
         state.ingest_readings(start_plots, config.plot_points);
-        state.write_mark_lines(&mut log_writer);
+        state.write_log_lines(&mut log_writer);
     }
     let mut serial_buf = [0u8; 1024];
 
@@ -847,7 +846,7 @@ pub fn run_plotter_mode(
                 KeyCode::Char('?') => state.show_help = true,
                 KeyCode::Char('m') if key.modifiers.is_empty() => {
                     state.mark_now();
-                    state.write_mark_lines(&mut log_writer);
+                    state.write_log_lines(&mut log_writer);
                 }
                 KeyCode::Char('q') | KeyCode::Esc => break,
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
@@ -971,10 +970,6 @@ pub fn run_plotter_mode(
         }
 
         for msg in std::mem::take(&mut state.pending_logs) {
-            if let Some(ref mut writer) = log_writer {
-                let _ = writeln!(writer, "SCRIPT [{}]: {}", get_timestamp(), msg);
-                let _ = writer.flush();
-            }
             state.last_error = Some(format!("[script] {msg}"));
         }
 
