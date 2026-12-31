@@ -111,7 +111,6 @@ fn graph_area(chart: Rect, first_x_label: &str, y_labels: &[String]) -> Rect {
     let left = y_labels
         .iter()
         .map(|label| label.len())
-        .chain([first_x_label.len().saturating_sub(1)])
         .max()
         .unwrap_or(0) as u16;
     let left = left.min(inner.width / 3) + 1; // plus the y axis
