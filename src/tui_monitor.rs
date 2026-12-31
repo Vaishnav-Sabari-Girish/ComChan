@@ -481,15 +481,19 @@ pub fn run_tui_mode(
                         }
                         KeyCode::Char('c') => state.clear_logs(),
                         KeyCode::Char('m') => {
-                            state.marks += 1;
-                            let label = format!("Mark {}", state.marks);
-                            let line = format!("MARK [{}]: {label}", get_timestamp());
-                            if let Some(ref mut w) = log_writer {
-                                let _ = writeln!(w, "{line}");
-                                let _ = w.flush();
+                            if state.marks >= 1_000 {
+                                state.set_status("Marker limit reached");
+                            } else {
+                                state.marks += 1;
+                                let label = format!("Mark {}", state.marks);
+                                let line = format!("MARK [{}]: {label}", get_timestamp());
+                                if let Some(ref mut w) = log_writer {
+                                    let _ = writeln!(w, "{line}");
+                                    let _ = w.flush();
+                                }
+                                state.push_line(line);
+                                state.set_status(&format!("Added {label}"));
                             }
-                            state.push_line(line);
-                            state.set_status(&format!("Added {label}"));
                         }
                         KeyCode::Char('n') => state.jump_to_match(true),
                         KeyCode::Char('N') => state.jump_to_match(false),
