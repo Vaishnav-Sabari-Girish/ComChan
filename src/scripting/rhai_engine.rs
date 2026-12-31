@@ -44,12 +44,17 @@ impl RhaiScriptEngine {
         engine.set_max_array_size(10_000);
         engine.set_max_map_size(1_000);
 
-        // `comchan::log`, `comchan::write`, `comchan::plot`
+        // `comchan::log`, `comchan::write`, `comchan::plot`, `comchan::mark`
         let mut api = Module::new();
         {
             let q = queue.clone();
             api.set_native_fn("log", move |msg: ImmutableString| {
                 push(&q, ScriptAction::Log(msg.to_string()));
+                Ok(())
+            });
+            let q = queue.clone();
+            api.set_native_fn("mark", move |label: ImmutableString| {
+                push(&q, ScriptAction::Mark(crate::export::clean_label(&label)));
                 Ok(())
             });
             let q = queue.clone();

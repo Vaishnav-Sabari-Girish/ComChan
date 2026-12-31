@@ -573,6 +573,7 @@ dependencies = [
  "ratatui-ratty",
  "ratatui-wireframe",
  "rhai",
+ "same-file",
  "serde",
  "serialport",
  "tokio",

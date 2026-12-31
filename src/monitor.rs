@@ -144,6 +144,15 @@ fn apply_script_actions(
                 }
             }
             ScriptAction::Plot { name, value } => plots.push((name, value)),
+            ScriptAction::Mark(label) => {
+                let label = crate::export::clean_label(&label);
+                print!("\r{color_magenta}[mark] {label}{color_reset}\r\n");
+                io::stdout().flush().ok();
+                if let Some(w) = log_writer.as_mut() {
+                    writeln!(w, "MARK [{}]: {}", get_timestamp(), label).ok();
+                    let _ = w.flush();
+                }
+            }
         }
     }
     unsent
@@ -629,6 +638,7 @@ pub fn run_normal_mode(
                     io::stdout().write_all(sim_text.as_bytes()).ok();
                     io::stdout().flush().ok();
                 }
+                crate::serial::log_rx(&mut log_writer, &sim_text);
 
                 let mut plots: Vec<(String, f64)> = Vec::new();
                 if let Some(host) = script_host.as_mut() {
@@ -655,6 +665,7 @@ pub fn run_normal_mode(
 
                         io::stdout().write_all(text.as_bytes()).ok();
                         io::stdout().flush().ok();
+                        crate::serial::log_rx(&mut log_writer, &payload);
                     }
                     crate::replay::ReplayEvent::Waiting => {}
                     crate::replay::ReplayEvent::Eof => {
