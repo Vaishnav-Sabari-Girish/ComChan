@@ -103,6 +103,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Logging into the file being replayed would feed the replay forever
+    if let (Some(log), Some(replay)) = (&merged.log_file, &merged.replay_file)
+        && std::fs::canonicalize(log)
+            .is_ok_and(|log| std::fs::canonicalize(replay).is_ok_and(|replay| log == replay))
+    {
+        return Err("--log and --replay cannot use the same file".into());
+    }
+
     let used_auto_port = {
         let first = merged
             .port

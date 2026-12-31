@@ -46,7 +46,7 @@ pub struct LuaScriptEngine {
 
 fn action_size(action: &ScriptAction) -> usize {
     match action {
-        ScriptAction::Log(s) | ScriptAction::Write(s) => s.len(),
+        ScriptAction::Log(s) | ScriptAction::Write(s) | ScriptAction::Mark(s) => s.len(),
         ScriptAction::Plot { name, .. } => name.len() + std::mem::size_of::<f64>(),
     }
 }
@@ -192,6 +192,15 @@ impl LuaScriptEngine {
             lua.create_function(move |_, (name, value): (mlua::LuaString, f64)| {
                 let name = bounded(&name, "plot name")?;
                 push(&q, ScriptAction::Plot { name, value });
+                Ok(())
+            })?,
+        )?;
+
+        let q = queue.clone();
+        api.set(
+            "mark",
+            lua.create_function(move |_, label: mlua::LuaString| {
+                push(&q, ScriptAction::Mark(bounded(&label, "mark label")?));
                 Ok(())
             })?,
         )?;

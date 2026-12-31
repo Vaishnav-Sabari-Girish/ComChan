@@ -1,8 +1,9 @@
 use crate::config::{ChartType, ExportMode, MergedConfig};
+use crate::export::{Mark, clean_label};
 use crate::parser::{SensorData, get_color_for_index, parse_sensor_data};
 use crate::rtt_reader::RttDefmtReader;
 use crate::serial::{
-    get_timestamp, parse_data_bits, parse_flow_control, parse_parity, parse_stop_bits,
+    get_timestamp, log_rx, parse_data_bits, parse_flow_control, parse_parity, parse_stop_bits,
 };
 use crossterm::{
     event::{self, KeyCode, KeyEventKind, KeyModifiers},
@@ -32,6 +33,8 @@ use ratatui_wireframe::WireframeWidget;
 use ratatui_ratty::{ObjectFormat, RattyGraphic, RattyGraphicSettings};
 
 const HIST_BINS: usize = 24;
+/// Oldest marks are dropped past this, in case a script marks every line
+const MAX_MARKS: usize = 1_000;
 
 type HistSeries = (String, Color, Vec<(f64, f64)>);
 
@@ -106,6 +109,7 @@ struct FrozenView {
     sensor_order: Vec<String>,
     global_y_min: f64,
     global_y_max: f64,
+    last_x: f64,
 }
 
 // ── Plotter state ─────────────────────────────────────────────────────────────
@@ -156,6 +160,13 @@ struct PlotterState {
     /// Messages from `comchan::log`, shown in the status bar and written to --log.
     pending_logs: Vec<String>,
     pending_writes: Vec<String>,
+
+    marks: Vec<Mark>,
+    manual_marks: u32,
+    /// Script marks waiting for their sample number
+    pending_marks: Vec<String>,
+    /// Lines still to be written to --log
+    pending_mark_lines: Vec<String>,
 }
 
 const DISCARD_FIRST_LINES: usize = 3;
@@ -252,6 +263,10 @@ impl PlotterState {
             script: None,
             pending_logs: Vec::new(),
             pending_writes: Vec::new(),
+            marks: Vec::new(),
+            manual_marks: 0,
+            pending_marks: Vec::new(),
+            pending_mark_lines: Vec::new(),
         }
     }
 
@@ -261,6 +276,37 @@ impl PlotterState {
             sensor_order: self.sensor_order.clone(),
             global_y_min: self.global_y_min,
             global_y_max: self.global_y_max,
+            last_x: self.last_x(),
+        }
+    }
+
+    /// Sample number of the latest reading
+    fn last_x(&self) -> f64 {
+        (self.x - 1.0).max(0.0)
+    }
+
+    fn add_mark(&mut self, label: String, x: f64) {
+        self.pending_mark_lines
+            .push(format!("MARK [{}]: {label} (sample {x})", get_timestamp()));
+        self.last_error = Some(format!("📌 {label} at sample {x}"));
+        self.marks.push(Mark { x, label });
+        if self.marks.len() > MAX_MARKS {
+            self.marks.remove(0);
+        }
+    }
+
+    /// Mark by hand. While paused this is the end of the frozen view
+    fn mark_now(&mut self) {
+        self.manual_marks += 1;
+        let x = self.frozen.as_ref().map_or(self.last_x(), |v| v.last_x);
+        self.add_mark(format!("Mark {}", self.manual_marks), x);
+    }
+
+    /// Call before the current line's readings are ingested
+    fn place_script_marks(&mut self, has_readings: bool) {
+        let x = if has_readings { self.x } else { self.last_x() };
+        for label in std::mem::take(&mut self.pending_marks) {
+            self.add_mark(label, x);
         }
     }
 
@@ -334,6 +380,7 @@ impl PlotterState {
                 mode,
                 self.solo.as_deref(),
                 &self.export_data,
+                &self.marks,
                 &basename,
                 &config.export_format,
                 &self.sensor_order,
@@ -367,6 +414,7 @@ impl PlotterState {
                 ScriptAction::Log(msg) => self.pending_logs.push(msg),
                 ScriptAction::Write(data) => self.pending_writes.push(data),
                 ScriptAction::Plot { name, value } => plots.push((name, value)),
+                ScriptAction::Mark(label) => self.pending_marks.push(clean_label(&label)),
             }
         }
     }
@@ -385,6 +433,7 @@ impl PlotterState {
             let actions = host.on_serial(&crate::monitor::strip_ansi(clean));
             self.handle_script_actions(actions, &mut readings);
         }
+        self.place_script_marks(!readings.is_empty());
         self.ingest_readings(readings, max_points);
     }
 
@@ -643,6 +692,7 @@ pub fn run_plotter_mode(
         state.script = Some(host);
         let mut start_plots = Vec::new();
         state.handle_script_actions(actions, &mut start_plots);
+        state.place_script_marks(!start_plots.is_empty());
         state.ingest_readings(start_plots, config.plot_points);
     }
     let mut serial_buf = [0u8; 1024];
@@ -726,6 +776,7 @@ pub fn run_plotter_mode(
                 KeyCode::Char('s') if key.modifiers.is_empty() => state.cycle_solo(),
 
                 KeyCode::Char('?') => state.show_help = true,
+                KeyCode::Char('m') if key.modifiers.is_empty() => state.mark_now(),
                 KeyCode::Char('q') | KeyCode::Esc => break,
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
 
@@ -780,6 +831,8 @@ pub fn run_plotter_mode(
                     state.sensors.clear();
                     state.sensor_order.clear();
                     state.export_data.clear();
+                    state.marks.clear();
+                    state.manual_marks = 0;
                     state.solo = None;
                     state.x = 0.0;
                     state.global_y_min = f64::INFINITY;
@@ -890,9 +943,14 @@ pub fn run_plotter_mode(
             let roll = (t * 0.8).cos() * 30.0;
             let yaw = (t * 2.0) % 360.0;
 
-            state.ingest_line(&format!("Pitch: {:.2}", pitch), config.plot_points);
-            state.ingest_line(&format!("Roll: {:.2}", roll), config.plot_points);
-            state.ingest_line(&format!("Yaw: {:.2}", yaw), config.plot_points);
+            for line in [
+                format!("Pitch: {pitch:.2}"),
+                format!("Roll: {roll:.2}"),
+                format!("Yaw: {yaw:.2}"),
+            ] {
+                log_rx(&mut log_writer, &line);
+                state.ingest_line(&line, config.plot_points);
+            }
 
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -900,6 +958,7 @@ pub fn run_plotter_mode(
         if let Some(ref mut replayer) = session_replayer {
             match replayer.next_payload() {
                 crate::replay::ReplayEvent::Payload(payload) => {
+                    log_rx(&mut log_writer, &payload);
                     state.ingest_line(&payload, config.plot_points);
                 }
                 crate::replay::ReplayEvent::Waiting => {}
@@ -1031,6 +1090,15 @@ pub fn run_plotter_mode(
                     }
                 }
             }
+        }
+
+        // After the reads, so that script marks follow their line in the log
+        for line in std::mem::take(&mut state.pending_mark_lines) {
+            if let Some(ref mut writer) = log_writer {
+                let _ = writeln!(writer, "{line}");
+                let _ = writer.flush();
+            }
+            needs_draw = true;
         }
 
         if state.total_samples != samples_before {
@@ -1190,6 +1258,23 @@ pub fn run_plotter_mode(
         } else {
             (state.x_bounds(), state.y_bounds(), "Sample", "Value")
         };
+
+        // Each mark is a vertical line on the live chart
+        let mark_lines: Vec<[(f64, f64); 2]> = state
+            .marks
+            .iter()
+            .filter(|_| !matches!(config.chart, ChartType::Hist))
+            .filter(|m| m.x >= x_bounds[0] && m.x <= x_bounds[1])
+            .map(|m| [(m.x, y_bounds[0]), (m.x, y_bounds[1])])
+            .collect();
+        let mut datasets = datasets;
+        datasets.extend(mark_lines.iter().map(|line| {
+            Dataset::default()
+                .marker(symbols::Marker::Braille)
+                .graph_type(GraphType::Line)
+                .style(Style::default().fg(Color::Gray))
+                .data(line)
+        }));
 
         let x_labels = [
             format!("{:.2}", x_bounds[0]),
@@ -1547,6 +1632,7 @@ pub fn run_plotter_mode(
                     Line::from(" [Tab]        : Toggle views"),
                     Line::from(" [Space]      : Pause / Resume data flow"),
                     Line::from(" [c]          : Clear all plotter data"),
+                    Line::from(" [m]          : Mark this moment"),
                     Line::from(" [Alt+1..9]   : Show only that sensor (again for all)"),
                     Line::from(" [Alt+0]      : Show all sensors"),
                     Line::from(" [s]          : Cycle through sensors"),

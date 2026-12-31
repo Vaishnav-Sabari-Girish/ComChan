@@ -7,6 +7,7 @@
 //!   ↑↓ PgUp/Dn scroll (disables auto-scroll)
 //!   Enter      jump to bottom + auto-scroll
 //!   c          clear buffer
+//!   m          mark this moment
 //!   ?          help
 //!   Ctrl+P     switch to plotter
 //!   Ctrl+G     detach
@@ -15,7 +16,7 @@
 use crate::config::MergedConfig;
 use crate::rtt_reader::RttDefmtReader;
 use crate::serial::{
-    get_timestamp, parse_data_bits, parse_flow_control, parse_parity, parse_stop_bits,
+    get_timestamp, log_rx, parse_data_bits, parse_flow_control, parse_parity, parse_stop_bits,
 };
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
@@ -170,6 +171,7 @@ struct TuiState {
     status_msg: Option<(String, Instant)>,
     max_lines: usize,
     receive_buf: String,
+    marks: u32,
 }
 
 impl TuiState {
@@ -187,6 +189,7 @@ impl TuiState {
             status_msg: None,
             max_lines: 50_000,
             receive_buf: String::new(),
+            marks: 0,
         }
     }
 
@@ -477,6 +480,17 @@ pub fn run_tui_mode(
                             state.input_buf.clear();
                         }
                         KeyCode::Char('c') => state.clear_logs(),
+                        KeyCode::Char('m') => {
+                            state.marks += 1;
+                            let label = format!("Mark {}", state.marks);
+                            let line = format!("MARK [{}]: {label}", get_timestamp());
+                            if let Some(ref mut w) = log_writer {
+                                let _ = writeln!(w, "{line}");
+                                let _ = w.flush();
+                            }
+                            state.push_line(line);
+                            state.set_status(&format!("Added {label}"));
+                        }
                         KeyCode::Char('n') => state.jump_to_match(true),
                         KeyCode::Char('N') => state.jump_to_match(false),
                         KeyCode::Up => {
@@ -552,10 +566,12 @@ pub fn run_tui_mode(
 
             if config.hex_mode || config.hex_pretty {
                 let hex_out = format!("{:?}", payload.as_bytes().hex_dump());
+                log_rx(&mut log_writer, &hex_out);
                 for line in hex_out.lines() {
                     state.push_line(line.to_string());
                 }
             } else {
+                log_rx(&mut log_writer, &payload);
                 state.push_line(format!("RX [{}]: {payload}", get_timestamp()));
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -570,6 +586,7 @@ pub fn run_tui_mode(
                         let readings = crate::parser::parse_sensor_data(&trimmed);
                         let _ = streamer.write_row(&readings);
                     }
+                    log_rx(&mut log_writer, &trimmed);
                     state.push_line(format!("RX [{}]: {trimmed}", get_timestamp()));
                 }
                 crate::replay::ReplayEvent::Waiting => {}
@@ -811,6 +828,11 @@ pub fn run_tui_mode(
                             Style::default().fg(Color::Yellow)
                         };
                         Line::from(Span::styled(raw.clone(), style))
+                    } else if raw.starts_with("MARK [") {
+                        let style = Style::default()
+                            .fg(Color::Magenta)
+                            .add_modifier(Modifier::BOLD);
+                        Line::from(Span::styled(raw.as_str(), style))
                     } else {
                         Line::from(raw.as_str())
                     }
@@ -881,7 +903,7 @@ pub fn run_tui_mode(
             );
 
             if state.show_help {
-                let area = centered_rect(60, 60, f.area());
+                let area = centered_rect(60, 70, f.area());
                 let help = vec![
                     Line::from(""),
                     Line::from(" [/]           Start search"),
@@ -890,6 +912,7 @@ pub fn run_tui_mode(
                     Line::from(" [↑][↓][PgUp]  Scroll (locks auto-scroll)"),
                     Line::from(" [Enter]/[End] Jump to bottom + auto-scroll"),
                     Line::from(" [c]           Clear log buffer"),
+                    Line::from(" [m]           Mark this moment"),
                     Line::from(" [Ctrl+P]      Switch to plotter"),
                     Line::from(" [Ctrl+G]      Detach"),
                     Line::from(" [q] / [Esc]   Quit"),

@@ -3,6 +3,7 @@ use crate::serial::get_timestamp;
 use image::{ImageFormat, RgbImage, codecs::jpeg::JpegEncoder};
 use plotters::coord::Shift;
 use plotters::prelude::*;
+use plotters::style::text_anchor::{HPos, Pos, VPos};
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::File;
@@ -17,9 +18,22 @@ const DARK_GRID: RGBColor = RGBColor(80, 80, 80);
 const HIST_BINS: usize = 24;
 const EXPORT_SIZE: (u32, u32) = (1200, 720);
 const JPEG_QUALITY: u8 = 95;
+const MARK_COLOR: RGBColor = RGBColor(255, 140, 0);
 
+// A labelled point in time, with 'x' being the sample number
+pub struct Mark {
+    pub x: f64,
+    pub label: String,
+}
+
+pub fn clean_label(label: &str) -> String {
+    label.chars().filter(|c| !c.is_control()).take(40).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn export_plot(
     data: &HashMap<String, Vec<(f64, f64)>>,
+    marks: &[Mark],
     basename: &str,
     formats: &[ExportFormat],
     sensor_order: &[String],
@@ -39,6 +53,7 @@ pub fn export_plot(
             draw_chart(
                 &root,
                 data,
+                marks,
                 sensor_order,
                 plot_title,
                 is_dark_mode,
@@ -55,6 +70,7 @@ pub fn export_plot(
                         draw_chart(
                             &root,
                             data,
+                            marks,
                             sensor_order,
                             plot_title,
                             is_dark_mode,
@@ -78,6 +94,7 @@ pub fn export_plot_with_mode(
     mode: ExportMode,
     solo: Option<&str>,
     data: &HashMap<String, Vec<(f64, f64)>>,
+    marks: &[Mark],
     basename: &str,
     formats: &[ExportFormat],
     sensor_order: &[String],
@@ -99,6 +116,7 @@ pub fn export_plot_with_mode(
 
         export_plot(
             &only,
+            marks,
             &format!("{basename}_{}_{safe_name}", index + 1),
             formats,
             sensor_order,
@@ -131,6 +149,7 @@ pub fn export_plot_with_mode(
         // `All`, or `Current` while every stream is on screen
         _ => export_plot(
             data,
+            marks,
             basename,
             formats,
             sensor_order,
@@ -162,6 +181,7 @@ fn save_raster(
 fn draw_chart<DB: DrawingBackend>(
     root: &DrawingArea<DB, Shift>,
     data: &HashMap<String, Vec<(f64, f64)>>,
+    marks: &[Mark],
     sensor_order: &[String],
     plot_title: &str,
     is_dark_mode: bool,
@@ -341,6 +361,29 @@ where
                         });
                 }
             }
+        }
+    }
+
+    // Marks are points in time, which a histogram has no axis for
+    if chart_type != ChartType::Hist {
+        let visible = marks.iter().filter(|m| m.x >= min_x && m.x <= max_x);
+        for (i, mark) in visible.enumerate() {
+            let line = PathElement::new(vec![(mark.x, min_y), (mark.x, max_y)], MARK_COLOR);
+            chart.draw_series(std::iter::once(line))?;
+
+            // Keep labels inside the plot, and stagger them so close ones stay readable
+            let side = if mark.x > (min_x + max_x) / 2.0 {
+                HPos::Right
+            } else {
+                HPos::Left
+            };
+            let style = ("sans-serif", 15)
+                .into_font()
+                .color(&MARK_COLOR)
+                .pos(Pos::new(side, VPos::Top));
+            let y = max_y - (max_y - min_y) * 0.04 * (i % 4) as f64;
+            let text = Text::new(mark.label.clone(), (mark.x, y), style);
+            chart.draw_series(std::iter::once(text))?;
         }
     }
 

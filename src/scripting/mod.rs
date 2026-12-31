@@ -22,6 +22,8 @@ pub enum ScriptAction {
     Write(String),
     /// Push a value to a named plot series.
     Plot { name: String, value: f64 },
+    /// Label the current point in the log and the plot.
+    Mark(String),
 }
 
 /// Result of one script callback: everything the script queued before it

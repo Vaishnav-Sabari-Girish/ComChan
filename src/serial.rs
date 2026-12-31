@@ -1,5 +1,7 @@
 use chrono::Local;
 use serialport::{DataBits, FlowControl, Parity, StopBits};
+use std::fs::File;
+use std::io::{BufWriter, Write};
 
 pub fn parse_data_bits(bits: u8) -> Result<DataBits, String> {
     match bits {
@@ -48,4 +50,12 @@ pub fn parse_flow_control(flow: &str) -> Result<FlowControl, String> {
 
 pub fn get_timestamp() -> String {
     Local::now().format("%H:%M:%S%.3f").to_string()
+}
+
+/// Write a received line to --log, if one is open
+pub fn log_rx(writer: &mut Option<BufWriter<File>>, line: &str) {
+    if let Some(w) = writer {
+        let _ = writeln!(w, "RX [{}]: {}", get_timestamp(), line.trim_end());
+        let _ = w.flush();
+    }
 }
