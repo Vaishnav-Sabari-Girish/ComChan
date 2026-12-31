@@ -381,8 +381,10 @@ files.
   view or each stream as a separate image. Skip the popup with
   `--export-mode all|current|separate` or `export_mode` in the config file.
 * **Marks** - Press `m` in the plotter or TUI to mark the moment something looks
-  wrong. Marks are written to `--log` and drawn on exported plots. Scripts can
-  add them with `comchan.mark("label")`.
+  wrong. Marks are written to `--log`. Plotter marks are also drawn on the live
+  chart and on exported time-series images (histograms have no time axis, so
+  they omit them). TUI marks are log entries only. Scripts can add marks with
+  `comchan.mark("label")`.
 * **Hardware Simulation** - Generate mock sensor data for testing without
 hardware.
 * **Rhai / Lua Scripting** - Parse custom protocols, transform and plot values

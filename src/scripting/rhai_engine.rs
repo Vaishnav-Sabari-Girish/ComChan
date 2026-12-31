@@ -54,7 +54,7 @@ impl RhaiScriptEngine {
             });
             let q = queue.clone();
             api.set_native_fn("mark", move |label: ImmutableString| {
-                push(&q, ScriptAction::Mark(label.to_string()));
+                push(&q, ScriptAction::Mark(crate::export::clean_label(&label)));
                 Ok(())
             });
             let q = queue.clone();

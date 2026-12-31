@@ -30,6 +30,15 @@ pub fn clean_label(label: &str) -> String {
     label.chars().filter(|c| !c.is_control()).take(40).collect()
 }
 
+/// First row where the span `start..end` is free, claiming it
+pub fn free_row(rows: &mut [Vec<(i32, i32)>], start: i32, end: i32) -> Option<usize> {
+    let row = rows
+        .iter()
+        .position(|taken| taken.iter().all(|&(s, e)| end <= s || start >= e))?;
+    rows[row].push((start, end));
+    Some(row)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn export_plot(
     data: &HashMap<String, Vec<(f64, f64)>>,
@@ -366,12 +375,16 @@ where
 
     // Marks are points in time, which a histogram has no axis for
     if chart_type != ChartType::Hist {
-        let visible = marks.iter().filter(|m| m.x >= min_x && m.x <= max_x);
-        for (i, mark) in visible.enumerate() {
+        const ROW_HEIGHT: u32 = 17;
+        let plot_height = chart.plotting_area().dim_in_pixel().1.max(ROW_HEIGHT);
+        let row_step = (max_y - min_y) * f64::from(ROW_HEIGHT) / f64::from(plot_height);
+        let mut rows = vec![Vec::new(); (plot_height / ROW_HEIGHT) as usize];
+
+        for mark in marks.iter().filter(|m| m.x >= min_x && m.x <= max_x) {
             let line = PathElement::new(vec![(mark.x, min_y), (mark.x, max_y)], MARK_COLOR);
             chart.draw_series(std::iter::once(line))?;
 
-            // Keep labels inside the plot, and stagger them so close ones stay readable
+            // Keep labels inside the plot and off each other
             let side = if mark.x > (min_x + max_x) / 2.0 {
                 HPos::Right
             } else {
@@ -381,9 +394,20 @@ where
                 .into_font()
                 .color(&MARK_COLOR)
                 .pos(Pos::new(side, VPos::Top));
-            let y = max_y - (max_y - min_y) * 0.04 * (i % 4) as f64;
-            let text = Text::new(mark.label.clone(), (mark.x, y), style);
-            chart.draw_series(std::iter::once(text))?;
+            let width = root.estimate_text_size(&mark.label, &style)?.0 as i32;
+            let px = chart.backend_coord(&(mark.x, max_y)).0;
+            let start = if matches!(side, HPos::Right) {
+                px - width
+            } else {
+                px
+            };
+
+            // With every row taken, the line is drawn without its label
+            if let Some(row) = free_row(&mut rows, start, start + width) {
+                let y = max_y - row_step * row as f64;
+                let text = Text::new(mark.label.clone(), (mark.x, y), style);
+                chart.draw_series(std::iter::once(text))?;
+            }
         }
     }
 

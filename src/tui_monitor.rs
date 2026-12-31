@@ -564,14 +564,15 @@ pub fn run_tui_mode(
                 let _ = streamer.write_row(&readings);
             }
 
+            // Always log the text itself: replay cannot read a multiline hex dump
+            log_rx(&mut log_writer, &payload);
+
             if config.hex_mode || config.hex_pretty {
                 let hex_out = format!("{:?}", payload.as_bytes().hex_dump());
-                log_rx(&mut log_writer, &hex_out);
                 for line in hex_out.lines() {
                     state.push_line(line.to_string());
                 }
             } else {
-                log_rx(&mut log_writer, &payload);
                 state.push_line(format!("RX [{}]: {payload}", get_timestamp()));
             }
             std::thread::sleep(Duration::from_millis(50));

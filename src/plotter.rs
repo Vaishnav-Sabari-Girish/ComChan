@@ -1,5 +1,5 @@
 use crate::config::{ChartType, ExportMode, MergedConfig};
-use crate::export::{Mark, clean_label};
+use crate::export::{Mark, clean_label, free_row};
 use crate::parser::{SensorData, get_color_for_index, parse_sensor_data};
 use crate::rtt_reader::RttDefmtReader;
 use crate::serial::{
@@ -35,6 +35,7 @@ use ratatui_ratty::{ObjectFormat, RattyGraphic, RattyGraphicSettings};
 const HIST_BINS: usize = 24;
 /// Oldest marks are dropped past this, in case a script marks every line
 const MAX_MARKS: usize = 1_000;
+const MARK_COLOR: Color = Color::Rgb(255, 140, 0);
 
 type HistSeries = (String, Color, Vec<(f64, f64)>);
 
@@ -101,6 +102,58 @@ fn popup_area(width: u16, lines: usize, r: Rect) -> Rect {
         y: r.y + (r.height - height) / 2,
         width,
         height,
+    }
+}
+
+/// Where `Chart` plots inside its bordered block. Ratatui does not expose this
+fn graph_area(chart: Rect, first_x_label: &str, y_labels: &[String]) -> Rect {
+    let inner = Block::default().borders(Borders::ALL).inner(chart);
+    let left = y_labels
+        .iter()
+        .map(|label| label.len())
+        .chain([first_x_label.len().saturating_sub(1)])
+        .max()
+        .unwrap_or(0) as u16;
+    let left = left.min(inner.width / 3) + 1; // plus the y axis
+
+    Rect {
+        x: inner.x + left,
+        y: inner.y,
+        width: inner.width.saturating_sub(left),
+        height: inner.height.saturating_sub(2), // x axis and its labels
+    }
+}
+
+fn draw_mark_labels(buf: &mut Buffer, graph: Rect, x_bounds: [f64; 2], marks: &[(f64, String)]) {
+    let span = x_bounds[1] - x_bounds[0];
+    if graph.width == 0 || graph.height < 2 || span <= 0.0 {
+        return;
+    }
+
+    // The top row is left for the axis title
+    let mut rows = vec![Vec::new(); usize::from(graph.height - 1)];
+    for (x, label) in marks {
+        // Braille has two dots per column
+        let dots = f64::from(graph.width) * 2.0 - 1.0;
+        let column = ((x - x_bounds[0]) / span * dots) as i32 / 2;
+        let width = Span::raw(label.as_str()).width() as i32;
+        let start = if column > i32::from(graph.width) / 2 {
+            column - width
+        } else {
+            column + 1
+        };
+        if start < 0 {
+            continue;
+        }
+        if let Some(row) = free_row(&mut rows, start, start + width + 1) {
+            buf.set_stringn(
+                graph.x + start as u16,
+                graph.y + 1 + row as u16,
+                label,
+                usize::from(graph.width).saturating_sub(start as usize),
+                Style::default().fg(MARK_COLOR),
+            );
+        }
     }
 }
 
@@ -419,7 +472,12 @@ impl PlotterState {
         }
     }
 
-    fn ingest_line(&mut self, line: &str, max_points: usize) {
+    fn ingest_line(
+        &mut self,
+        line: &str,
+        max_points: usize,
+        log_writer: &mut Option<BufWriter<std::fs::File>>,
+    ) {
         let clean = line.trim();
 
         if self.lines_discarded < DISCARD_FIRST_LINES {
@@ -435,6 +493,17 @@ impl PlotterState {
         }
         self.place_script_marks(!readings.is_empty());
         self.ingest_readings(readings, max_points);
+        // Before the next line is logged, so the log stays in order
+        self.write_mark_lines(log_writer);
+    }
+
+    fn write_mark_lines(&mut self, log_writer: &mut Option<BufWriter<std::fs::File>>) {
+        for mark_line in std::mem::take(&mut self.pending_mark_lines) {
+            if let Some(writer) = log_writer {
+                let _ = writeln!(writer, "{mark_line}");
+                let _ = writer.flush();
+            }
+        }
     }
 
     /// Feed (name, value) pairs into the CSV stream, sensors and export buffers.
@@ -694,6 +763,7 @@ pub fn run_plotter_mode(
         state.handle_script_actions(actions, &mut start_plots);
         state.place_script_marks(!start_plots.is_empty());
         state.ingest_readings(start_plots, config.plot_points);
+        state.write_mark_lines(&mut log_writer);
     }
     let mut serial_buf = [0u8; 1024];
 
@@ -776,7 +846,10 @@ pub fn run_plotter_mode(
                 KeyCode::Char('s') if key.modifiers.is_empty() => state.cycle_solo(),
 
                 KeyCode::Char('?') => state.show_help = true,
-                KeyCode::Char('m') if key.modifiers.is_empty() => state.mark_now(),
+                KeyCode::Char('m') if key.modifiers.is_empty() => {
+                    state.mark_now();
+                    state.write_mark_lines(&mut log_writer);
+                }
                 KeyCode::Char('q') | KeyCode::Esc => break,
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
 
@@ -949,7 +1022,7 @@ pub fn run_plotter_mode(
                 format!("Yaw: {yaw:.2}"),
             ] {
                 log_rx(&mut log_writer, &line);
-                state.ingest_line(&line, config.plot_points);
+                state.ingest_line(&line, config.plot_points, &mut log_writer);
             }
 
             std::thread::sleep(Duration::from_millis(50));
@@ -959,7 +1032,7 @@ pub fn run_plotter_mode(
             match replayer.next_payload() {
                 crate::replay::ReplayEvent::Payload(payload) => {
                     log_rx(&mut log_writer, &payload);
-                    state.ingest_line(&payload, config.plot_points);
+                    state.ingest_line(&payload, config.plot_points, &mut log_writer);
                 }
                 crate::replay::ReplayEvent::Waiting => {}
                 crate::replay::ReplayEvent::Eof => {
@@ -978,7 +1051,7 @@ pub fn run_plotter_mode(
                                 writeln!(writer, "RX [{}]: {}", get_timestamp(), line.trim_end());
                             let _ = writer.flush();
                         }
-                        state.ingest_line(&line, config.plot_points);
+                        state.ingest_line(&line, config.plot_points, &mut log_writer);
                     }
                 }
                 Err(e) => {
@@ -1032,7 +1105,7 @@ pub fn run_plotter_mode(
                                         let _ = writer.flush();
                                     }
 
-                                    state.ingest_line(&line, config.plot_points);
+                                    state.ingest_line(&line, config.plot_points, &mut log_writer);
                                 }
                             }
                         }
@@ -1073,7 +1146,7 @@ pub fn run_plotter_mode(
                                     let _ = writer.flush();
                                 }
 
-                                state.ingest_line(&line, config.plot_points);
+                                state.ingest_line(&line, config.plot_points, &mut log_writer);
                             }
                         }
                         Ok(_) => break,
@@ -1090,15 +1163,6 @@ pub fn run_plotter_mode(
                     }
                 }
             }
-        }
-
-        // After the reads, so that script marks follow their line in the log
-        for line in std::mem::take(&mut state.pending_mark_lines) {
-            if let Some(ref mut writer) = log_writer {
-                let _ = writeln!(writer, "{line}");
-                let _ = writer.flush();
-            }
-            needs_draw = true;
         }
 
         if state.total_samples != samples_before {
@@ -1259,20 +1323,24 @@ pub fn run_plotter_mode(
             (state.x_bounds(), state.y_bounds(), "Sample", "Value")
         };
 
-        // Each mark is a vertical line on the live chart
-        let mark_lines: Vec<[(f64, f64); 2]> = state
+        // Each mark is a labelled vertical line on the live chart
+        let visible_marks: Vec<(f64, String)> = state
             .marks
             .iter()
             .filter(|_| !matches!(config.chart, ChartType::Hist))
             .filter(|m| m.x >= x_bounds[0] && m.x <= x_bounds[1])
-            .map(|m| [(m.x, y_bounds[0]), (m.x, y_bounds[1])])
+            .map(|m| (m.x, m.label.clone()))
+            .collect();
+        let mark_lines: Vec<[(f64, f64); 2]> = visible_marks
+            .iter()
+            .map(|&(x, _)| [(x, y_bounds[0]), (x, y_bounds[1])])
             .collect();
         let mut datasets = datasets;
         datasets.extend(mark_lines.iter().map(|line| {
             Dataset::default()
                 .marker(symbols::Marker::Braille)
                 .graph_type(GraphType::Line)
-                .style(Style::default().fg(Color::Gray))
+                .style(Style::default().fg(MARK_COLOR))
                 .data(line)
         }));
 
@@ -1353,6 +1421,9 @@ pub fn run_plotter_mode(
                         );
 
                     f.render_widget(chart, main_row[0]);
+
+                    let graph = graph_area(main_row[0], &x_labels[0], &y_labels);
+                    draw_mark_labels(f.buffer_mut(), graph, x_bounds, &visible_marks);
 
                     // ── The Fix: Clear the GPU graphic ──
                     #[cfg(feature = "ratty")]

@@ -105,8 +105,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Logging into the file being replayed would feed the replay forever
     if let (Some(log), Some(replay)) = (&merged.log_file, &merged.replay_file)
-        && std::fs::canonicalize(log)
-            .is_ok_and(|log| std::fs::canonicalize(replay).is_ok_and(|replay| log == replay))
+        // Compares file identity, so hard links and symlinks are caught too
+        && same_file::is_same_file(log, replay).unwrap_or(false)
     {
         return Err("--log and --replay cannot use the same file".into());
     }

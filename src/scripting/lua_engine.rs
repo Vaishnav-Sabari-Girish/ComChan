@@ -200,7 +200,8 @@ impl LuaScriptEngine {
         api.set(
             "mark",
             lua.create_function(move |_, label: mlua::LuaString| {
-                push(&q, ScriptAction::Mark(bounded(&label, "mark label")?));
+                let label = bounded(&label, "mark label")?;
+                push(&q, ScriptAction::Mark(crate::export::clean_label(&label)));
                 Ok(())
             })?,
         )?;
