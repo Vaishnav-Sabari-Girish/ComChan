@@ -16,7 +16,8 @@
 use crate::config::MergedConfig;
 use crate::rtt_reader::RttDefmtReader;
 use crate::serial::{
-    get_timestamp, log_rx, parse_data_bits, parse_flow_control, parse_parity, parse_stop_bits,
+    buffer_rx, flush_log, get_timestamp, log_rx, parse_data_bits, parse_flow_control, parse_parity,
+    parse_stop_bits,
 };
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
@@ -325,7 +326,7 @@ pub fn run_tui_mode(
 
     let mut session_replayer = if let Some(ref path) = config.replay_file {
         Some(
-            crate::replay::SessionReplayer::new(path)
+            crate::replay::SessionReplayer::new(path, config.replay_speed)
                 .map_err(|e| format!("Failed to open replay file '{path}': {e}"))?,
         )
     } else {
@@ -480,6 +481,16 @@ pub fn run_tui_mode(
                             state.input_buf.clear();
                         }
                         KeyCode::Char('c') => state.clear_logs(),
+                        KeyCode::Char('+' | '=') => {
+                            if let Some(ref mut replayer) = session_replayer {
+                                replayer.faster();
+                            }
+                        }
+                        KeyCode::Char('-') => {
+                            if let Some(ref mut replayer) = session_replayer {
+                                replayer.slower();
+                            }
+                        }
                         KeyCode::Char('m') => {
                             if state.marks >= 1_000 {
                                 state.set_status("Marker limit reached");
@@ -584,20 +595,30 @@ pub fn run_tui_mode(
 
         // Replay
         if let Some(ref mut replayer) = session_replayer {
-            match replayer.next_payload() {
-                crate::replay::ReplayEvent::Payload(payload) => {
-                    let trimmed = payload.trim_end().to_string();
-                    if let Some(ref mut streamer) = csv_streamer {
-                        let readings = crate::parser::parse_sensor_data(&trimmed);
-                        let _ = streamer.write_row(&readings);
+            if let Some(ref mut streamer) = csv_streamer {
+                streamer.begin_batch();
+            }
+            for _ in 0..crate::replay::MAX_BATCH {
+                match replayer.next_payload() {
+                    crate::replay::ReplayEvent::Payload(payload) => {
+                        let trimmed = payload.trim_end().to_string();
+                        if let Some(ref mut streamer) = csv_streamer {
+                            let readings = crate::parser::parse_sensor_data(&trimmed);
+                            let _ = streamer.write_row(&readings);
+                        }
+                        buffer_rx(&mut log_writer, &trimmed);
+                        state.push_line(format!("RX [{}]: {trimmed}", get_timestamp()));
                     }
-                    log_rx(&mut log_writer, &trimmed);
-                    state.push_line(format!("RX [{}]: {trimmed}", get_timestamp()));
+                    crate::replay::ReplayEvent::Waiting => break,
+                    crate::replay::ReplayEvent::Eof => {
+                        std::thread::sleep(Duration::from_millis(50));
+                        break;
+                    }
                 }
-                crate::replay::ReplayEvent::Waiting => {}
-                crate::replay::ReplayEvent::Eof => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+            }
+            flush_log(&mut log_writer);
+            if let Some(ref mut streamer) = csv_streamer {
+                let _ = streamer.end_batch();
             }
         }
 
@@ -786,6 +807,11 @@ pub fn run_tui_mode(
             )
         };
 
+        let replay_info = session_replayer.as_ref().map_or_else(String::new, |r| {
+            let done = if r.is_finished() { " (finished)" } else { "" };
+            format!("  |  replay {}x{done}", r.speed())
+        });
+
         terminal.draw(|f| {
             let root = Layout::default()
                 .direction(Direction::Vertical)
@@ -804,8 +830,9 @@ pub fn run_tui_mode(
                 state.scroll = state.scroll.min(max_scroll);
             }
 
-            let title =
-                format!(" ComChan TUI  [{port_disp} @ {baud}]  {log_count} lines{match_info} ");
+            let title = format!(
+                " ComChan TUI  [{port_disp} @ {baud}]  {log_count} lines{replay_info}{match_info} "
+            );
             let border_color = if matches!(state.focus, Focus::Logs) {
                 Color::Cyan
             } else {
@@ -918,6 +945,7 @@ pub fn run_tui_mode(
                     Line::from(" [Enter]/[End] Jump to bottom + auto-scroll"),
                     Line::from(" [c]           Clear log buffer"),
                     Line::from(" [m]           Mark this moment"),
+                    Line::from(" [+] / [-]     Replay faster / slower"),
                     Line::from(" [Ctrl+P]      Switch to plotter"),
                     Line::from(" [Ctrl+G]      Detach"),
                     Line::from(" [q] / [Esc]   Quit"),

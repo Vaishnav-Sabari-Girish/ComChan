@@ -365,7 +365,8 @@ hardware resets.
   * Histogram
 * **3D Spatial Telemetry (IMU)** - Real-time 3D rotation dashboard.
 * **Real-Time Session Replay** - Replay previously recorded `.log` or `.csv`
-files.
+files in the TUI. Set the speed with `--replay-speed` (or `replay_speed` in the
+config file), and change it live with `+` / `-`.
 * **Continuous CSV Streaming** - Stream parsed numeric data to CSV on-the-fly.
 * **Hex Dump View** - Inspect raw binary payloads with `--hex` or
 `--hex-pretty`.

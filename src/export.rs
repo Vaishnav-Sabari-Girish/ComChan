@@ -489,6 +489,7 @@ pub struct CsvStreamer {
     writer: BufWriter<std::fs::File>,
     headers: Vec<String>,
     header_written: bool,
+    batching: bool,
 }
 
 impl CsvStreamer {
@@ -529,7 +530,18 @@ impl CsvStreamer {
             writer: BufWriter::new(file),
             headers,
             header_written,
+            batching: false,
         })
+    }
+
+    /// Hold back the per-row flush until `end_batch`
+    pub fn begin_batch(&mut self) {
+        self.batching = true;
+    }
+
+    pub fn end_batch(&mut self) -> std::io::Result<()> {
+        self.batching = false;
+        self.writer.flush()
     }
 
     pub fn write_row(&mut self, parsed_data: &[(String, f64)]) -> std::io::Result<()> {
@@ -567,7 +579,9 @@ impl CsvStreamer {
             }
         }
         writeln!(self.writer)?;
-        self.writer.flush()?;
+        if !self.batching {
+            self.writer.flush()?;
+        }
         Ok(())
     }
 }

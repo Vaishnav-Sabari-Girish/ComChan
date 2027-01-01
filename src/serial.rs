@@ -54,8 +54,19 @@ pub fn get_timestamp() -> String {
 
 /// Write a received line to --log, if one is open
 pub fn log_rx(writer: &mut Option<BufWriter<File>>, line: &str) {
+    buffer_rx(writer, line);
+    flush_log(writer);
+}
+
+/// Like `log_rx` without the flush. Call `flush_log` after the batch
+pub fn buffer_rx(writer: &mut Option<BufWriter<File>>, line: &str) {
     if let Some(w) = writer {
         let _ = writeln!(w, "RX [{}]: {}", get_timestamp(), line.trim_end());
+    }
+}
+
+pub fn flush_log(writer: &mut Option<BufWriter<File>>) {
+    if let Some(w) = writer {
         let _ = w.flush();
     }
 }

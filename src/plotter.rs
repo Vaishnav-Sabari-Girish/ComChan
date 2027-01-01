@@ -3,7 +3,8 @@ use crate::export::{Mark, clean_label, free_row};
 use crate::parser::{SensorData, get_color_for_index, parse_sensor_data};
 use crate::rtt_reader::RttDefmtReader;
 use crate::serial::{
-    get_timestamp, log_rx, parse_data_bits, parse_flow_control, parse_parity, parse_stop_bits,
+    buffer_rx, flush_log, get_timestamp, log_rx, parse_data_bits, parse_flow_control, parse_parity,
+    parse_stop_bits,
 };
 use crossterm::{
     event::{self, KeyCode, KeyEventKind, KeyModifiers},
@@ -748,7 +749,7 @@ pub fn run_plotter_mode(
 
     let mut session_replayer = if let Some(ref path) = config.replay_file {
         Some(
-            crate::replay::SessionReplayer::new(path)
+            crate::replay::SessionReplayer::new(path, config.replay_speed)
                 .map_err(|e| format!("Failed to open replay file '{}' : {}", path, e))?,
         )
     } else {
@@ -1023,15 +1024,25 @@ pub fn run_plotter_mode(
         }
 
         if let Some(ref mut replayer) = session_replayer {
-            match replayer.next_payload() {
-                crate::replay::ReplayEvent::Payload(payload) => {
-                    log_rx(&mut log_writer, &payload);
-                    state.ingest_line(&payload, config.plot_points, &mut log_writer);
+            if let Some(ref mut streamer) = state.csv_streamer {
+                streamer.begin_batch();
+            }
+            for _ in 0..crate::replay::MAX_BATCH {
+                match replayer.next_payload() {
+                    crate::replay::ReplayEvent::Payload(payload) => {
+                        buffer_rx(&mut log_writer, &payload);
+                        state.ingest_line(&payload, config.plot_points, &mut log_writer);
+                    }
+                    crate::replay::ReplayEvent::Waiting => break,
+                    crate::replay::ReplayEvent::Eof => {
+                        std::thread::sleep(Duration::from_millis(100));
+                        break;
+                    }
                 }
-                crate::replay::ReplayEvent::Waiting => {}
-                crate::replay::ReplayEvent::Eof => {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
+            }
+            flush_log(&mut log_writer);
+            if let Some(ref mut streamer) = state.csv_streamer {
+                let _ = streamer.end_batch();
             }
         }
 

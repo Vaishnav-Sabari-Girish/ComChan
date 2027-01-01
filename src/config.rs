@@ -237,6 +237,25 @@ impl Serialize for BrailleModel {
     }
 }
 
+fn parse_replay_speed(s: &str) -> Result<f64, String> {
+    let trimmed = s.trim();
+    let number = trimmed.strip_suffix(['x', 'X']).unwrap_or(trimmed);
+    let speed = number
+        .parse()
+        .map_err(|_| format!("Invalid replay speed '{s}'"))?;
+    crate::replay::validate_speed(speed)
+}
+
+fn deserialize_replay_speed<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let speed = f64::deserialize(deserializer)?;
+    crate::replay::validate_speed(speed)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Config {
     pub port: Option<String>,
@@ -258,6 +277,8 @@ pub struct Config {
     pub simulate: Option<bool>,
     pub csv_file: Option<String>,
     pub replay_file: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_replay_speed")]
+    pub replay_speed: Option<f64>,
     pub hex_mode: Option<bool>,
     pub hex_pretty: Option<bool>,
     pub obj_file: Option<String>,
@@ -290,6 +311,7 @@ impl Default for Config {
             simulate: Some(false),
             csv_file: None,
             replay_file: None,
+            replay_speed: Some(1.0),
             hex_mode: Some(false),
             hex_pretty: Some(false),
             obj_file: None,
@@ -412,6 +434,14 @@ pub struct Args {
     )]
     pub replay_file: Option<String>,
 
+    #[arg(
+        long = "replay-speed",
+        value_name = "SPEED",
+        value_parser = parse_replay_speed,
+        help = "Replay speed multiplier, 0.1 to 100 (e.g. 2 or 10x) [default: 1]"
+    )]
+    pub replay_speed: Option<f64>,
+
     #[arg(short = 'x', long = "hex", action = clap::ArgAction::SetTrue, help = "Display incoming serial data in hex dump format")]
     pub hex_mode: Option<bool>,
 
@@ -484,6 +514,7 @@ pub struct MergedConfig {
     pub simulate: bool,
     pub csv_file: Option<String>,
     pub replay_file: Option<String>,
+    pub replay_speed: f64,
     pub hex_mode: bool,
     pub hex_pretty: bool,
     pub obj_file: Option<String>,
@@ -647,6 +678,10 @@ pub fn generate_default_config(path: Option<PathBuf>) -> Result<(), Box<dyn std:
 }
 
 pub fn merge_config_and_args(config: Config, args: Args) -> MergedConfig {
+    let replay_file = args.replay_file.or(config.replay_file);
+    // Replay opens in the TUI by default. --script is not supported there yet
+    let replay_tui = replay_file.is_some() && args.script.is_none();
+
     MergedConfig {
         port: args.port.or_else(|| config.port.map(|p| vec![p])),
         baud: args.baud.or(config.baud).unwrap_or(9600),
@@ -669,7 +704,7 @@ pub fn merge_config_and_args(config: Config, args: Args) -> MergedConfig {
         list_ports: args.list_ports,
         verbose: args.verbose.or(config.verbose).unwrap_or(false),
         plot: args.plot || config.plot.unwrap_or(false),
-        tui: args.tui || config.tui.unwrap_or(false),
+        tui: args.tui || config.tui.unwrap_or(false) || replay_tui,
         plot_points: args.plot_points.or(config.plot_points).unwrap_or(100),
         zephyr: args.zephyr || config.zephyr.unwrap_or(false),
         export_limit: args
@@ -682,7 +717,8 @@ pub fn merge_config_and_args(config: Config, args: Args) -> MergedConfig {
             .unwrap_or_else(|| "Sensor Data".to_string()),
         simulate: args.simulate || config.simulate.unwrap_or(false),
         csv_file: args.csv_file.or(config.csv_file),
-        replay_file: args.replay_file.or(config.replay_file),
+        replay_file,
+        replay_speed: args.replay_speed.or(config.replay_speed).unwrap_or(1.0),
         hex_mode: args.hex_mode.unwrap_or(false) || config.hex_mode.unwrap_or(false),
         hex_pretty: args.hex_pretty.unwrap_or(false) || config.hex_pretty.unwrap_or(false),
         obj_file: args.obj_file.or(config.obj_file),
