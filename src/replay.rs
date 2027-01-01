@@ -7,7 +7,9 @@ pub const MIN_SPEED: f64 = 0.1;
 pub const MAX_SPEED: f64 = 100.0;
 
 /// Speeds the `+` and `-` keys step through
-const SPEED_STEPS: [f64; 9] = [0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0];
+const SPEED_STEPS: [f64; 10] = [
+    MIN_SPEED, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, MAX_SPEED,
+];
 
 /// Upper bound on lines handled per UI loop iteration, so input stays responsive
 pub const MAX_BATCH: usize = 256;

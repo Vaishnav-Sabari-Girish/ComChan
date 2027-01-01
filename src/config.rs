@@ -238,7 +238,8 @@ impl Serialize for BrailleModel {
 }
 
 fn parse_replay_speed(s: &str) -> Result<f64, String> {
-    let number = s.trim().trim_end_matches(['x', 'X']);
+    let trimmed = s.trim();
+    let number = trimmed.strip_suffix(['x', 'X']).unwrap_or(trimmed);
     let speed = number
         .parse()
         .map_err(|_| format!("Invalid replay speed '{s}'"))?;

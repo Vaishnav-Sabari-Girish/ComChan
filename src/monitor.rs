@@ -666,16 +666,18 @@ pub fn run_normal_mode(
 
                             io::stdout().write_all(text.as_bytes()).ok();
                             io::stdout().flush().ok();
-                            crate::serial::log_rx(&mut log_writer, &payload);
+                            crate::serial::buffer_rx(&mut log_writer, &payload);
                         }
                         crate::replay::ReplayEvent::Waiting => break,
                         crate::replay::ReplayEvent::Eof => {
+                            crate::serial::flush_log(&mut log_writer);
                             println!("\n{color_yellow}Replay Finished.{color_reset}");
                             running.store(false, std::sync::atomic::Ordering::SeqCst);
                             break 'monitor;
                         }
                     }
                 }
+                crate::serial::flush_log(&mut log_writer);
             }
 
             if let Some(reader) = rtt_reader.as_mut() {

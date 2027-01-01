@@ -16,7 +16,8 @@
 use crate::config::MergedConfig;
 use crate::rtt_reader::RttDefmtReader;
 use crate::serial::{
-    get_timestamp, log_rx, parse_data_bits, parse_flow_control, parse_parity, parse_stop_bits,
+    buffer_rx, flush_log, get_timestamp, log_rx, parse_data_bits, parse_flow_control, parse_parity,
+    parse_stop_bits,
 };
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
@@ -594,6 +595,9 @@ pub fn run_tui_mode(
 
         // Replay
         if let Some(ref mut replayer) = session_replayer {
+            if let Some(ref mut streamer) = csv_streamer {
+                streamer.begin_batch();
+            }
             for _ in 0..crate::replay::MAX_BATCH {
                 match replayer.next_payload() {
                     crate::replay::ReplayEvent::Payload(payload) => {
@@ -602,7 +606,7 @@ pub fn run_tui_mode(
                             let readings = crate::parser::parse_sensor_data(&trimmed);
                             let _ = streamer.write_row(&readings);
                         }
-                        log_rx(&mut log_writer, &trimmed);
+                        buffer_rx(&mut log_writer, &trimmed);
                         state.push_line(format!("RX [{}]: {trimmed}", get_timestamp()));
                     }
                     crate::replay::ReplayEvent::Waiting => break,
@@ -611,6 +615,10 @@ pub fn run_tui_mode(
                         break;
                     }
                 }
+            }
+            flush_log(&mut log_writer);
+            if let Some(ref mut streamer) = csv_streamer {
+                let _ = streamer.end_batch();
             }
         }
 
