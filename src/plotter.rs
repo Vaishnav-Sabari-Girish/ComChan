@@ -748,7 +748,7 @@ pub fn run_plotter_mode(
 
     let mut session_replayer = if let Some(ref path) = config.replay_file {
         Some(
-            crate::replay::SessionReplayer::new(path)
+            crate::replay::SessionReplayer::new(path, config.replay_speed)
                 .map_err(|e| format!("Failed to open replay file '{}' : {}", path, e))?,
         )
     } else {
@@ -1023,14 +1023,17 @@ pub fn run_plotter_mode(
         }
 
         if let Some(ref mut replayer) = session_replayer {
-            match replayer.next_payload() {
-                crate::replay::ReplayEvent::Payload(payload) => {
-                    log_rx(&mut log_writer, &payload);
-                    state.ingest_line(&payload, config.plot_points, &mut log_writer);
-                }
-                crate::replay::ReplayEvent::Waiting => {}
-                crate::replay::ReplayEvent::Eof => {
-                    std::thread::sleep(Duration::from_millis(100));
+            for _ in 0..crate::replay::MAX_BATCH {
+                match replayer.next_payload() {
+                    crate::replay::ReplayEvent::Payload(payload) => {
+                        log_rx(&mut log_writer, &payload);
+                        state.ingest_line(&payload, config.plot_points, &mut log_writer);
+                    }
+                    crate::replay::ReplayEvent::Waiting => break,
+                    crate::replay::ReplayEvent::Eof => {
+                        std::thread::sleep(Duration::from_millis(100));
+                        break;
+                    }
                 }
             }
         }

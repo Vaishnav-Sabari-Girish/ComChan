@@ -279,7 +279,7 @@ pub fn run_normal_mode(
 
     let mut session_replayer = if let Some(ref path) = config.replay_file {
         Some(
-            crate::replay::SessionReplayer::new(path)
+            crate::replay::SessionReplayer::new(path, config.replay_speed)
                 .map_err(|e| format!("Failed to open replay file '{}': {}", path, e))?,
         )
     } else {
@@ -616,7 +616,7 @@ pub fn run_normal_mode(
         }
 
         // Read / Write Data
-        while running.load(std::sync::atomic::Ordering::SeqCst) && is_connected {
+        'monitor: while running.load(std::sync::atomic::Ordering::SeqCst) && is_connected {
             if config.simulate {
                 let t = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -659,19 +659,21 @@ pub fn run_normal_mode(
             }
 
             if let Some(ref mut replayer) = session_replayer {
-                match replayer.next_payload() {
-                    crate::replay::ReplayEvent::Payload(payload) => {
-                        let text = format!("{}\r\n", payload);
+                for _ in 0..crate::replay::MAX_BATCH {
+                    match replayer.next_payload() {
+                        crate::replay::ReplayEvent::Payload(payload) => {
+                            let text = format!("{}\r\n", payload);
 
-                        io::stdout().write_all(text.as_bytes()).ok();
-                        io::stdout().flush().ok();
-                        crate::serial::log_rx(&mut log_writer, &payload);
-                    }
-                    crate::replay::ReplayEvent::Waiting => {}
-                    crate::replay::ReplayEvent::Eof => {
-                        println!("\n{color_yellow}Replay Finished.{color_reset}");
-                        running.store(false, std::sync::atomic::Ordering::SeqCst);
-                        break;
+                            io::stdout().write_all(text.as_bytes()).ok();
+                            io::stdout().flush().ok();
+                            crate::serial::log_rx(&mut log_writer, &payload);
+                        }
+                        crate::replay::ReplayEvent::Waiting => break,
+                        crate::replay::ReplayEvent::Eof => {
+                            println!("\n{color_yellow}Replay Finished.{color_reset}");
+                            running.store(false, std::sync::atomic::Ordering::SeqCst);
+                            break 'monitor;
+                        }
                     }
                 }
             }
